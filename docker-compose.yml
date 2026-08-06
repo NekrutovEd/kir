@@ -9,6 +9,10 @@ services:
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env
+    environment:
+      # Домашний каталог для git: при user с чужим uid его нет,
+      # и git не может записать свой конфиг. Кладём на том.
+      HOME: /app/data
     volumes:
       - ./data:/app/data
       - ./workspace:/app/workspace
@@ -36,6 +40,10 @@ services:
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env.aurora
+    environment:
+      # Домашний каталог для git: при user с чужим uid его нет,
+      # и git не может записать свой конфиг. Кладём на том.
+      HOME: /app/data
     volumes:
       - ./instances/aurora/data:/app/data
       - ./instances/aurora/workspace:/app/workspace
@@ -63,6 +71,10 @@ services:
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env.lyra
+    environment:
+      # Домашний каталог для git: при user с чужим uid его нет,
+      # и git не может записать свой конфиг. Кладём на том.
+      HOME: /app/data
     volumes:
       - ./instances/lyra/data:/app/data
       - ./instances/lyra/workspace:/app/workspace
@@ -165,6 +177,10 @@ services:
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env.nova
+    environment:
+      # Домашний каталог для git: при user с чужим uid его нет,
+      # и git не может записать свой конфиг. Кладём на том.
+      HOME: /app/data
     volumes:
       - ./instances/nova/data:/app/data
       - ./instances/nova/workspace:/app/workspace
