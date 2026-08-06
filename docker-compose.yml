@@ -2,6 +2,11 @@ services:
   kir:
     build: .
     container_name: kir-agent
+    # По умолчанию образ работает от непривилегированного node (uid 1000).
+    # Если смонтированные тома принадлежат другому пользователю (частый
+    # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
+    # иначе контейнер не сможет писать в data/ и workspace/.
+    user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env
     volumes:
@@ -24,6 +29,11 @@ services:
     build: .
     image: kir-kir            # reuse the kir image instead of rebuilding
     container_name: kir-aurora-agent
+    # По умолчанию образ работает от непривилегированного node (uid 1000).
+    # Если смонтированные тома принадлежат другому пользователю (частый
+    # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
+    # иначе контейнер не сможет писать в data/ и workspace/.
+    user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env.aurora
     volumes:
@@ -46,6 +56,11 @@ services:
     build: .
     image: kir-kir            # reuse the kir image instead of rebuilding
     container_name: kir-lyra-agent
+    # По умолчанию образ работает от непривилегированного node (uid 1000).
+    # Если смонтированные тома принадлежат другому пользователю (частый
+    # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
+    # иначе контейнер не сможет писать в data/ и workspace/.
+    user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env.lyra
     volumes:
@@ -74,6 +89,11 @@ services:
     build: .
     image: kir-kir            # тот же образ, другая команда
     container_name: kir-mcp-mattermost
+    # По умолчанию образ работает от непривилегированного node (uid 1000).
+    # Если смонтированные тома принадлежат другому пользователю (частый
+    # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
+    # иначе контейнер не сможет писать в data/ и workspace/.
+    user: "${KIR_RUN_USER:-node}"
     restart: unless-stopped
     env_file: .env.nova    # нужны только MM_* — остальное игнорируется
     environment:
@@ -95,6 +115,11 @@ services:
   mcp-jira:
     image: ghcr.io/sooperset/mcp-atlassian:0.23.0
     container_name: kir-mcp-jira
+    # По умолчанию образ работает от непривилегированного node (uid 1000).
+    # Если смонтированные тома принадлежат другому пользователю (частый
+    # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
+    # иначе контейнер не сможет писать в data/ и workspace/.
+    user: "${KIR_RUN_USER:-node}"
     restart: unless-stopped
     env_file: .env.nova    # JIRA_URL / JIRA_USERNAME / JIRA_API_TOKEN
     environment:
@@ -133,6 +158,11 @@ services:
     build: .
     image: kir-kir            # reuse the kir image instead of rebuilding
     container_name: kir-nova-agent
+    # По умолчанию образ работает от непривилегированного node (uid 1000).
+    # Если смонтированные тома принадлежат другому пользователю (частый
+    # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
+    # иначе контейнер не сможет писать в data/ и workspace/.
+    user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
     env_file: .env.nova
     volumes:
