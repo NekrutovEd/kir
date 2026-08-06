@@ -33,6 +33,7 @@ tar --exclude='node_modules' --exclude='dist' --exclude='.git' \
     --exclude='data' --exclude='./workspace' --exclude='instances' \
     --exclude='.env' --exclude='.env.*' --exclude='CREDENTIALS.md' \
     --exclude='.antel' --exclude='.playwright-mcp' \
+    --exclude='docker-compose.override.yml' \
     -czf /tmp/kir-deploy.tar.gz .
 
 # ── 2. Заливка ─────────────────────────────────────────────────────────────
@@ -50,8 +51,10 @@ mkdir -p /tmp/kir-env-backup && rm -f /tmp/kir-env-backup/*
 cp .env* /tmp/kir-env-backup/ 2>/dev/null || true
 
 # Сносим только код. data/, workspace/, instances/ и env остаются на месте.
+# docker-compose.override.yml — локальная настройка развёртывания (свои имена
+# сервисов, доп. тома). В репозитории её нет, и деплой не должен её сносить.
 find . -maxdepth 1 ! -name . ! -name data ! -name workspace ! -name instances \
-    ! -name '.env*' -exec rm -rf {} +
+    ! -name '.env*' ! -name 'docker-compose.override.yml' -exec rm -rf {} +
 
 tar -xzf /tmp/kir-deploy.tar.gz
 cp /tmp/kir-env-backup/.env* . 2>/dev/null || true

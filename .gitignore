@@ -29,6 +29,9 @@ client_secret_*.json
 id_rsa*
 id_ed25519*
 
+# Локальная настройка развёртывания: свои имена сервисов, доп. тома.
+docker-compose.override.yml
+
 # Артефакты инструментов и агентов.
 .antel/
 .playwright-mcp/
