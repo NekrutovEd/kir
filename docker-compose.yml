@@ -1,0 +1,146 @@
+services:
+  kir:
+    build: .
+    container_name: kir-agent
+    restart: on-failure:3
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+      - ./workspace:/app/workspace
+      - ./config:/app/config
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Второй полностью изолированный экземпляр. Свой бот, своя личность, память
+  # и эволюция — общего только образ и токен доступа к модели.
+  # По умолчанию не стартует: docker compose --profile aurora up -d
+  # Нужен .env.aurora (см. .env.example) с уникальным SERVER_PORT.
+  kir-aurora:
+    build: .
+    image: kir-kir            # reuse the kir image instead of rebuilding
+    container_name: kir-aurora-agent
+    restart: on-failure:3
+    env_file: .env.aurora
+    volumes:
+      - ./instances/aurora/data:/app/data
+      - ./instances/aurora/workspace:/app/workspace
+      - ./config:/app/config
+    network_mode: host          # loopback bind inside container; port via SERVER_PORT
+    profiles: ["aurora"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3003/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Третий экземпляр — тот же шаблон. Копируй этот блок для каждого нового
+  # агента, меняя имя, env-файл, каталоги в instances/ и SERVER_PORT.
+  # Запуск: docker compose --profile lyra up -d
+  kir-lyra:
+    build: .
+    image: kir-kir            # reuse the kir image instead of rebuilding
+    container_name: kir-lyra-agent
+    restart: on-failure:3
+    env_file: .env.lyra
+    volumes:
+      - ./instances/lyra/data:/app/data
+      - ./instances/lyra/workspace:/app/workspace
+      - ./config:/app/config
+    network_mode: host          # loopback bind inside container; port via SERVER_PORT
+    profiles: ["lyra"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3004/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ── Вынесенные MCP-серверы ───────────────────────────────────────────────
+  # Живут отдельными долгоживущими процессами вместо перезапуска на каждый ход.
+  # Зачем: CLI поднимает stdio-серверы неблокирующе, и инструменты могут не
+  # успеть зарегистрироваться к сборке промпта — модель ловит «No such tool
+  # available». Плюс каждый старт Mattermost MCP = новый логин с новым
+  # TOTP-кодом, а старт Python-процесса Jira MCP сам по себе небыстрый.
+  # Включаются вместе с экземпляром: docker compose --profile nova --profile mcp up -d
+  # Экземпляр подхватывает их через MM_MCP_URL / JIRA_MCP_URL в своём env-файле.
+  # Если переменные не заданы, код откатывается к stdio-режиму.
+  mcp-mattermost:
+    build: .
+    image: kir-kir            # тот же образ, другая команда
+    container_name: kir-mcp-mattermost
+    restart: unless-stopped
+    env_file: .env.nova    # нужны только MM_* — остальное игнорируется
+    environment:
+      MM_MCP_PORT: "9100"
+      MM_MCP_HOST: "127.0.0.1"
+    command: ["node", "dist/mcp/mattermost-http.js"]
+    network_mode: host
+    profiles: ["mcp"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9100/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  mcp-jira:
+    image: ghcr.io/sooperset/mcp-atlassian:0.23.0
+    container_name: kir-mcp-jira
+    restart: unless-stopped
+    env_file: .env.nova    # JIRA_URL / JIRA_USERNAME / JIRA_API_TOKEN
+    environment:
+      TRANSPORT: streamable-http
+      PORT: "9110"
+      HOST: "127.0.0.1"
+      # Обязательно для HTTP-режима: иначе сервер работает как многопользо-
+      # вательский и ждёт креды в заголовке Authorization от каждого клиента,
+      # игнорируя JIRA_* из env, — на любой запрос отвечает 401.
+      IGNORE_HEADER_AUTH: "true"
+      # И второе: сняв требование заголовка, сервер всё равно отказывается
+      # выполнять вызовы под «глобальными кредами оператора» — tools/list
+      # отвечает, а tools/call падает с «refusing to serve an unauthenticated
+      # request». Флаг предназначен для однопользовательских развёртываний:
+      # один личный токен, свой контейнер на экземпляр.
+      ALLOW_GLOBAL_CRED_FALLBACK: "true"
+      TOOLSETS: all
+      # Белый список синхронизирован с JIRA_DEFAULT_TOOLS в src/llm/transport/cli.ts.
+      # Гейт записи по проектам остаётся в KIR (PreToolUse), здесь его нет.
+      ENABLED_TOOLS: >-
+        jira_search,jira_get_issue,jira_get_all_projects,jira_search_projects,
+        jira_get_project_issues,jira_get_project_issue_types,jira_get_create_fields,
+        jira_search_fields,jira_get_transitions,jira_get_user_profile,
+        jira_search_assignable_users,jira_get_agile_boards,jira_get_sprints_from_board,
+        jira_get_project_versions,jira_create_issue,jira_update_issue,
+        jira_transition_issue,jira_add_comment,jira_edit_comment,jira_assign_issue
+    network_mode: host
+    profiles: ["mcp"]
+
+  # Четвёртый экземпляр — пример рабочего агента с интеграциями.
+  # Mattermost MCP и realtime-слушатель упоминаний включаются самим наличием
+  # MM_* в env, Jira MCP — наличием JIRA_*. У экземпляров без этих переменных
+  # интеграции просто не поднимаются.
+  # Запуск: docker compose --profile nova up -d
+  kir-nova:
+    build: .
+    image: kir-kir            # reuse the kir image instead of rebuilding
+    container_name: kir-nova-agent
+    restart: on-failure:3
+    env_file: .env.nova
+    volumes:
+      - ./instances/nova/data:/app/data
+      - ./instances/nova/workspace:/app/workspace
+      - ./config:/app/config
+    network_mode: host          # loopback bind inside container; port via SERVER_PORT
+    profiles: ["nova"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3005/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

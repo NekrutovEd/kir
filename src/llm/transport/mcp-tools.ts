@@ -1,0 +1,203 @@
+// ---------------------------------------------------------------------------
+// KIR tools as an in-process MCP server for the Claude Agent SDK (CLI transport).
+//
+// Each of the 8 remaining tools is wrapped with the SDK `tool()` helper using a
+// zod schema equivalent to its original JSON input_schema. The handler simply
+// delegates to the existing `executeToolCall` (approval flow, hooks, executor
+// logic untouched) with `user_id` injected from the bound turn context.
+// ---------------------------------------------------------------------------
+
+import { z } from 'zod';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
+import { executeToolCall } from '../../skills/executor.js';
+
+// The 8 tools exposed via MCP (Google integrations removed in REWORK_V2).
+export const KIR_MCP_TOOL_NAMES = [
+    'deferred_task',
+    'memory',
+    'kg',
+    'memory_tunnels',
+    'file',
+    'interactive_prompt',
+    'session',
+    'config',
+    'mm_watch',
+] as const;
+
+export type KirMcpToolName = (typeof KIR_MCP_TOOL_NAMES)[number];
+
+/** Wrap a raw executor result string into an MCP CallToolResult. */
+function toResult(text: string) {
+    return { content: [{ type: 'text' as const, text }] };
+}
+
+/**
+ * Build a `tool()` definition for a given tool name, binding the userId so the
+ * executor receives it exactly as the API tool-loop used to inject it.
+ */
+function makeTool(
+    userId: string,
+    name: KirMcpToolName,
+    description: string,
+    shape: z.ZodRawShape,
+): SdkMcpToolDefinition<z.ZodRawShape> {
+    return tool(name, description, shape, async (args: Record<string, unknown>) => {
+        const result = await executeToolCall(name, { ...args, user_id: userId });
+        return toResult(result);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Zod schemas — equivalent to the original input_schema definitions.
+// ---------------------------------------------------------------------------
+
+function deferredTaskTool(userId: string) {
+    return makeTool(userId, 'deferred_task',
+        'Manage scheduled tasks. create: set fire_at (UTC ISO) + payload.prompt. list: filter by status. cancel: provide task_id.',
+        {
+            action: z.enum(['create', 'list', 'cancel']),
+            fire_at: z.string().describe('UTC ISO 8601 datetime. Convert from user timezone.').optional(),
+            payload: z.object({
+                prompt: z.string().describe('Instruction to yourself in the future. Write as a task, not a note.').optional(),
+                tools: z.array(z.string()).describe('Tool names needed at execution time (optional).').optional(),
+            }).optional(),
+            context: z.string().describe('Brief label for logs.').optional(),
+            deliver_to: z.enum(['user', 'silent', 'agent']).optional(),
+            recurrence_cron: z.string().describe('Cron expression for recurring tasks.').optional(),
+            status: z.enum(['scheduled', 'completed', 'cancelled', 'failed']).describe('Filter for list action.').optional(),
+            task_id: z.string().describe('Task ID for cancel action.').optional(),
+        });
+}
+
+function memoryTool(userId: string) {
+    return makeTool(userId, 'memory',
+        'Fallback memory (narratives). search: query. save: content + category. Use kg first for facts.',
+        {
+            action: z.enum(['search', 'save']),
+            query: z.string().optional(),
+            content: z.string().optional(),
+            category: z.string().describe('E.g. fact, preference, note, context.').optional(),
+            wing: z.string().optional(),
+            room: z.string().optional(),
+        });
+}
+
+function kgTool(userId: string) {
+    return makeTool(userId, 'kg',
+        'PRIMARY fact storage. add: subject+predicate+object (+anchor_date/date_type for date facts). query/timeline: name. today: date-relevant facts. invalidate: end a fact.',
+        {
+            action: z.enum(['add', 'query', 'invalidate', 'timeline', 'today']),
+            subject: z.string().optional(),
+            predicate: z.string().optional(),
+            object: z.string().optional(),
+            name: z.string().optional(),
+            valid_from: z.string().optional(),
+            valid_to: z.string().optional(),
+            as_of: z.string().optional(),
+            confidence: z.number().optional(),
+            ended_at: z.string().optional(),
+            anchor_date: z.string().describe('MM-DD recurring yearly, YYYY-MM-DD one-time, DD monthly, 0-6 weekly (0=Sun,1=Mon).').optional(),
+            date_type: z.enum(['recurring', 'one_time', 'monthly', 'weekly']).optional(),
+            range_end: z.string().describe('End date for multi-day events (same format as anchor_date).').optional(),
+            target_date: z.string().describe('YYYY-MM-DD for today action (default: today Moscow).').optional(),
+            window_days: z.number().describe('Look-ahead days for today action (default: 0).').optional(),
+        });
+}
+
+function memoryTunnelsTool(userId: string) {
+    return makeTool(userId, 'memory_tunnels',
+        'Cross-context links. find: wing_a + wing_b. traverse: room (+max_hops).',
+        {
+            action: z.enum(['find', 'traverse']),
+            wing_a: z.string().optional(),
+            wing_b: z.string().optional(),
+            room: z.string().optional(),
+            max_hops: z.number().optional(),
+        });
+}
+
+function fileTool(userId: string) {
+    return makeTool(userId, 'file',
+        'Workspace file ops. read/list: path. write: path + content. Key files: SOUL.md, RULES.md, USER.md.',
+        {
+            action: z.enum(['read', 'write', 'list']),
+            path: z.string().describe('Relative to workspace/ (e.g. "SOUL.md").').optional(),
+            content: z.string().describe('File content (for write).').optional(),
+        });
+}
+
+function interactivePromptTool(userId: string) {
+    return makeTool(userId, 'interactive_prompt',
+        'Send buttons to user and wait for selection.',
+        {
+            prompt_text: z.string(),
+            buttons: z.array(z.object({
+                label: z.string(),
+                value: z.string(),
+            })),
+            timeout_seconds: z.number().optional(),
+        });
+}
+
+function sessionTool(userId: string) {
+    return makeTool(userId, 'session',
+        'Sub-agent sessions. spawn: task. send: target_session + message. list/kill: run_id (for kill).',
+        {
+            action: z.enum(['spawn', 'send', 'list', 'kill']),
+            task: z.string().describe('Task description (for spawn).').optional(),
+            label: z.string().optional(),
+            target_session: z.string().optional(),
+            message: z.string().optional(),
+            wait_for_reply: z.boolean().optional(),
+            run_id: z.string().optional(),
+            timeout_seconds: z.number().optional(),
+        });
+}
+
+function configTool(userId: string) {
+    return makeTool(userId, 'config',
+        'Runtime config. get: key (optional, omit for all). set: key + value. reload: no params.',
+        {
+            action: z.enum(['get', 'set', 'reload']),
+            key: z.string().optional(),
+            value: z.string().optional(),
+        });
+}
+
+function mmWatchTool(userId: string) {
+    return makeTool(userId, 'mm_watch',
+        'Подписки на каналы и треды, которые слушаются целиком (не только упоминания). '
+        + 'list: посмотреть текущие. watch_channel/unwatch_channel: channel_id (+name, reason). '
+        + 'watch_thread/unwatch_thread: root_id (+channel_id, label). '
+        + 'Треды без активности 14 дней отпадают сами.',
+        {
+            action: z.enum(['list', 'watch_channel', 'unwatch_channel', 'watch_thread', 'unwatch_thread']),
+            channel_id: z.string().describe('ID канала из инструментов Mattermost.').optional(),
+            name: z.string().describe('Человекочитаемое имя канала (для себя).').optional(),
+            reason: z.string().describe('Зачем слушаем — чтобы потом осознанно чистить.').optional(),
+            root_id: z.string().describe('ID корневого поста треда.').optional(),
+            label: z.string().describe('О чём тред (для себя).').optional(),
+        });
+}
+
+const TOOL_BUILDERS: Record<KirMcpToolName, (userId: string) => SdkMcpToolDefinition<z.ZodRawShape>> = {
+    deferred_task: deferredTaskTool,
+    memory: memoryTool,
+    kg: kgTool,
+    memory_tunnels: memoryTunnelsTool,
+    file: fileTool,
+    interactive_prompt: interactivePromptTool,
+    session: sessionTool,
+    config: configTool,
+    mm_watch: mmWatchTool,
+};
+
+/**
+ * Build KIR tool definitions bound to a userId.
+ * @param only Optional subset of tool names to expose (e.g. evolution → file+kg).
+ */
+export function buildKirTools(userId: string, only?: readonly KirMcpToolName[]): SdkMcpToolDefinition<z.ZodRawShape>[] {
+    const names = only ?? KIR_MCP_TOOL_NAMES;
+    return names.map((n) => TOOL_BUILDERS[n](userId));
+}

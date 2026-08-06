@@ -1,0 +1,221 @@
+import type { Tool } from './client.js';
+import { buildMemoryPromptSection } from '../memory/prompt-section.js';
+import { getMemoryConfig } from '../memory/index.js';
+import { SYSTEM_PROMPT_CACHE_BOUNDARY } from './cache.js';
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export interface SystemPromptParams {
+    /** Current ISO 8601 datetime */
+    currentDatetime: string;
+    /** User timezone (e.g. "Europe/Moscow") */
+    userTimezone: string;
+    /** User display name (optional) */
+    userName?: string;
+    /** List of available tools with descriptions */
+    tools: Tool[];
+    /** Number of active deferred tasks */
+    activeDeferredTasksCount: number;
+    /** Memory context retrieved for the current query (optional) */
+    memoryContext?: string;
+    /** Bootstrap context section (SOUL.md, RULES.md, USER.md) injected from workspace */
+    bootstrapContext?: string;
+    /** Skills prompt section (XML list of available skills). */
+    skillsPrompt?: string;
+    /** Date-relevant facts from KG (birthdays, events, etc.) */
+    dateFacts?: string;
+    /**
+     * Auto-selected memory hits for the current query (hot path). Rendered in the
+     * dynamic section with sources so the model can judge relevance itself.
+     */
+    autoMemory?: Array<{ sourceFile: string; chunkText: string }>;
+    /**
+     * Transport the prompt is built for.
+     *  - 'api'  (default): includes the markdown tools section and the
+     *    system-prompt cache boundary (Anthropic prompt caching).
+     *  - 'cli': omits the tools section (SDK tools self-describe) and the cache
+     *    boundary (the CLI caches internally).
+     */
+    transport?: 'cli' | 'api';
+}
+
+// ---------------------------------------------------------------------------
+// Section builders
+// ---------------------------------------------------------------------------
+
+function buildIdentity(): string {
+    return [
+        '# Идентичность',
+        '',
+        'Ты — персональный ассистент, работающий в среде KIR.',
+        'Кто ты, как себя ведёшь и чем занимаешься — определяется workspace-файлами (SOUL.md, RULES.md, USER.md).',
+        'Если SOUL.md присутствует — воплощай его личность и тон.',
+    ].join('\n');
+}
+
+/** Part of day (утро/день/вечер/ночь) for a UTC datetime in the given timezone. */
+function partOfDay(currentDatetime: string, tz: string): string {
+    let hour: number;
+    try {
+        const hh = new Intl.DateTimeFormat('en-GB', {
+            timeZone: tz, hour: '2-digit', hour12: false,
+        }).format(new Date(currentDatetime));
+        hour = parseInt(hh, 10);
+    } catch {
+        hour = new Date(currentDatetime).getUTCHours();
+    }
+    if (hour >= 5 && hour < 12) return 'утро';
+    if (hour >= 12 && hour < 18) return 'день';
+    if (hour >= 18 && hour < 23) return 'вечер';
+    return 'ночь';
+}
+
+function buildContext(params: SystemPromptParams): string {
+    const lines: string[] = [
+        '# Текущий контекст',
+        '',
+        `- Дата и время (UTC): ${params.currentDatetime}`,
+        `- Часовой пояс пользователя: ${params.userTimezone}`,
+        `- Сейчас ${partOfDay(params.currentDatetime, params.userTimezone)} (по местному времени)`,
+    ];
+
+    if (params.userName) {
+        lines.push(`- Имя пользователя: ${params.userName}`);
+    }
+
+    if (params.activeDeferredTasksCount > 0) {
+        lines.push(`- Активных отложенных задач: ${params.activeDeferredTasksCount}`);
+    }
+
+    return lines.join('\n');
+}
+
+/** Auto-selected memory hits (hot path) — dynamic, with sources. */
+function buildAutoMemorySection(hits: SystemPromptParams['autoMemory']): string {
+    if (!hits || hits.length === 0) return '';
+
+    const lines: string[] = [
+        '# Из памяти (автоподбор, проверяй актуальность)',
+        '',
+        'Подобрано автоматически по теме сообщения. Может быть устаревшим — сверяйся, прежде чем опираться.',
+        '',
+    ];
+    for (const h of hits) {
+        const quote = h.chunkText.replace(/\s+/g, ' ').trim().slice(0, 300);
+        lines.push(`- "${quote}" (источник: ${h.sourceFile})`);
+    }
+    return lines.join('\n');
+}
+
+/**
+ * Technical rules that MUST be hardcoded (not suitable for editable RULES.md).
+ * Communication/behavioral rules live in RULES.md to avoid duplication.
+ */
+function buildTechnicalRules(params: SystemPromptParams): string {
+    const tz = params.userTimezone;
+    return [
+        '# Технические правила',
+        '',
+        '## fire_at в deferred tasks',
+        `- ВАЖНО: fire_at должен быть в UTC. Пользователь говорит время в ${tz}.`,
+        `- Конвертируй: если ${tz} = UTC+3 и пользователь говорит "в 10:00", fire_at = "07:00:00Z".`,
+        '',
+        '## payload.prompt в deferred tasks',
+        '- Это ИНСТРУКЦИЯ ТЕБЕ В БУДУЩЕМ — пиши как задание, не как заметку.',
+        '- ПЛОХО: "Собраться на игру"',
+        '- ХОРОШО: "Напомнить пользователю собираться на игру. Тепло и мотивирующе."',
+        '- Без инструментов по умолчанию. Если нужен — payload.tools: ["имя"].',
+        '',
+        '## Сообщения от планировщика',
+        '- Префикс [ПЛАНИРОВЩИК] — внутренняя система. Отвечай ПОЛЬЗОВАТЕЛЮ от своего имени.',
+        '- НЕ упоминай планировщик, систему задач или что пришло напоминание.',
+    ].join('\n');
+}
+
+function buildToolsSection(tools: Tool[]): string {
+    if (tools.length === 0) return '';
+
+    const lines: string[] = ['# Доступные инструменты', ''];
+
+    for (const tool of tools) {
+        const desc = tool.description ? ` — ${tool.description}` : '';
+        lines.push(`- \`${tool.name}\`${desc}`);
+    }
+    lines.push('');
+
+    return lines.join('\n');
+}
+
+function buildSkillsSection(skillsPrompt: string | undefined): string {
+    if (!skillsPrompt || skillsPrompt.trim().length === 0) return '';
+
+    return [
+        '# Навыки (Skills)',
+        '',
+        'Если задача соответствует навыку — прочитай его SKILL.md, затем следуй инструкциям.',
+        '',
+        skillsPrompt,
+    ].join('\n');
+}
+
+function buildBootstrapSection(bootstrapContext: string | undefined): string {
+    if (!bootstrapContext || bootstrapContext.trim().length === 0) return '';
+
+    // Append KG/memory guidance
+    const guidance = buildMemoryPromptSection(getMemoryConfig());
+    const guidanceBlock = guidance.length > 0
+        ? '\n\n' + guidance.join('\n')
+        : '';
+
+    return bootstrapContext + guidanceBlock;
+}
+
+function buildMemorySection(memoryContext: string | undefined): string {
+    if (!memoryContext || memoryContext.includes('no entries') || memoryContext.includes('Memory is empty')) {
+        return '';
+    }
+
+    return [
+        '# Контекст из памяти',
+        '',
+        memoryContext,
+    ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Main builder
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the system prompt dynamically from parameters and context.
+ *
+ * Stable sections (cacheable): identity, technical rules, tools, skills, bootstrap (SOUL+RULES+USER).
+ * Dynamic sections (per-request): current datetime, memory context.
+ *
+ * Communication/behavioral rules live in RULES.md (loaded via bootstrap) to avoid duplication.
+ */
+export function buildSystemPrompt(params: SystemPromptParams): string {
+    const isCli = params.transport === 'cli';
+
+    const stableSections = [
+        buildIdentity(),
+        buildTechnicalRules(params),
+        // CLI: SDK tools self-describe, so the markdown tools section is dropped.
+        isCli ? '' : buildToolsSection(params.tools),
+        buildSkillsSection(params.skillsPrompt),
+        buildBootstrapSection(params.bootstrapContext),
+    ].filter((s) => s.length > 0);
+
+    const dynamicSections = [
+        buildContext(params),
+        params.dateFacts ? `# Важные даты\n\n${params.dateFacts}` : '',
+        buildAutoMemorySection(params.autoMemory),
+        buildMemorySection(params.memoryContext),
+    ].filter((s) => s.length > 0);
+
+    // CLI: no Anthropic cache boundary (the CLI caches inside its own session).
+    const separator = isCli ? '\n\n' : SYSTEM_PROMPT_CACHE_BOUNDARY;
+    return stableSections.join('\n\n') + separator + dynamicSections.join('\n\n');
+}

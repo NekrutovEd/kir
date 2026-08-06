@@ -1,0 +1,423 @@
+import { loadConfig, type Config } from './config.js';
+import { initDb, getDb } from './db/index.js';
+import { initLogger, logger } from './logger.js';
+import { initMemory, closeMemory } from './memory/index.js';
+import { initSecrets } from './security/index.js';
+import { initLLM } from './llm/client.js';
+import { createBot, startBot } from './telegram/bot.js';
+import { setMessageProcessor } from './telegram/handlers.js';
+import { sendMessage } from './telegram/sender.js';
+// Approval is now wired internally via setupApprovalHandler → setSendApprovalCallback
+import { startServer, stopServer } from './server/index.js';
+import { ensureRepo } from './workspace/git-safety.js';
+import { startHeartbeat, stopHeartbeat, setHeartbeatSendCallback } from './heartbeat/index.js';
+import { initStt } from './stt/index.js';
+import type { Bot } from 'grammy';
+import { seedWorkspaceFromTemplates } from './workspace/bootstrap.js';
+
+// ---------------------------------------------------------------------------
+// Placeholder imports — these modules may not exist yet.
+// We use dynamic imports so the file loads even if they are missing.
+// ---------------------------------------------------------------------------
+
+async function tryImport<T>(path: string): Promise<T | null> {
+    try {
+        return await import(path);
+    } catch {
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User provisioning
+// ---------------------------------------------------------------------------
+
+function ensureUser(userId: string, channel: string = 'telegram'): void {
+    const db = getDb();
+
+    const existing = db.get<{ id: string }>('SELECT id FROM users WHERE id = ?', userId);
+    if (!existing) {
+        db.run(
+            `INSERT INTO users (id) VALUES (?)`,
+            userId,
+        );
+        logger.info('main', 'user_created', { userId });
+    }
+
+    const existingChannel = db.get<{ user_id: string }>(
+        `SELECT user_id FROM user_channels WHERE channel = ? AND channel_user_id = ?`,
+        channel,
+        userId,
+    );
+    if (!existingChannel) {
+        db.run(
+            `INSERT INTO user_channels (user_id, channel, channel_user_id) VALUES (?, ?, ?)`,
+            userId,
+            channel,
+            userId,
+        );
+        logger.info('main', 'user_channel_created', { userId, channel });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main startup
+// ---------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+    // 1. Load config
+    const config: Config = loadConfig();
+
+    // 2. Init logger
+    initLogger(config.paths.logs);
+    logger.info('main', 'startup_begin', { version: '0.1.0' });
+
+    // Init config hot-reload
+    try {
+        const hotReload = await import('./config/hot-reload.js');
+        hotReload.initConfigHotReload(config.paths.workspace);
+        logger.info('main', 'config_hot_reload_initialized');
+    } catch (err) {
+        logger.warn('main', 'config_hot_reload_init_failed', { error: String(err) });
+    }
+
+    // 3. Init database (runs migrations)
+    initDb(config.paths.db);
+    logger.info('main', 'db_initialized');
+
+    // 4. Разложить заготовки workspace, если их ещё нет. Сам каталог не лежит
+    // в репозитории — агент пишет туда личные данные владельца.
+    seedWorkspaceFromTemplates(config.paths.workspace);
+
+    // 4a. Init memory system (separate SQLite DB for FTS5 index)
+    initMemory(config.paths.workspace, config.paths.memoryDb);
+    logger.info('main', 'memory_initialized');
+
+    // 4b. Ensure the workspace is git-versioned (safety net for self-evolution)
+    try {
+        await ensureRepo();
+        logger.info('main', 'workspace_git_ready');
+    } catch (err) {
+        logger.warn('main', 'workspace_git_init_failed', { error: String(err) });
+    }
+
+    // 5. Init secrets encryption
+    initSecrets(config.encryptionKey);
+    logger.info('main', 'secrets_initialized');
+
+    // 5b. Init speech-to-text (needs DB for daily usage counters)
+    initStt(config.stt);
+
+    // 6. Init LLM client.
+    //    The 'api' transport requires an Anthropic API key; the 'cli' transport
+    //    (default) uses the Claude Code CLI and needs no key here. Skip init when
+    //    running CLI-only without a key so startup doesn't fail.
+    if (config.anthropic.apiKey) {
+        initLLM(config.anthropic.apiKey, config.anthropic.model);
+        logger.info('main', 'llm_initialized', { transport: config.llm.transport });
+    } else {
+        logger.info('main', 'llm_api_skipped', { transport: config.llm.transport });
+    }
+
+    // 7. Create Telegram bot
+    const bot: Bot = createBot(config);
+    logger.info('main', 'bot_created');
+
+    // 8. Set up message processor
+    //    When Telegram receives a message → call agent.processMessage()
+    const agentModule = await tryImport<{
+        processMessage: (userId: string, text: string) => Promise<string>;
+        processSystemEvent: (params: { userId: string; prompt: string; context?: string; sessionKey?: string }) => Promise<string>;
+    }>('./agent/index.js');
+
+    const processMessage = agentModule?.processMessage ?? (async (_userId: string, text: string) => {
+        logger.warn('main', 'agent_not_available', { text: text.slice(0, 100) });
+        return 'Agent module is not yet implemented. Message received but cannot be processed.';
+    });
+
+    setMessageProcessor(async (userId: string, text: string) => {
+        // Ensure user exists in DB on first message
+        ensureUser(userId, 'telegram');
+        return processMessage(userId, text);
+    });
+    logger.info('main', 'message_processor_set');
+
+    // 8b. Approval is now handled internally by setupApprovalHandler (called in bot.ts)
+
+    // 9. Set up delivery callbacks: scheduler can send messages via Telegram bot
+    const schedulerDelivery = await tryImport<{
+        setSendCallback: (fn: (chatId: string, text: string) => Promise<void>) => void;
+    }>('./scheduler/delivery.js');
+
+    if (schedulerDelivery?.setSendCallback) {
+        schedulerDelivery.setSendCallback(async (chatId: string, text: string) => {
+            await sendMessage(bot, chatId, text);
+        });
+        logger.info('main', 'delivery_callback_set');
+    }
+
+    // Set up agent callback for scheduler executor
+    const schedulerExecutor = await tryImport<{
+        setAgentCallback: (fn: (userId: string, text: string) => Promise<string>) => void;
+        setProcessAndDeliverCallback: (fn: (userId: string, text: string) => Promise<string>) => void;
+        setSystemEventCallback: (fn: ((params: {
+            userId: string;
+            prompt: string;
+            context?: string;
+            tools?: unknown[];
+            systemPrompt?: string;
+        }) => Promise<string>) | null) => void;
+    }>('./scheduler/executor.js');
+
+    if (schedulerExecutor?.setAgentCallback) {
+        schedulerExecutor.setAgentCallback(processMessage);
+        logger.info('main', 'agent_callback_set');
+    }
+
+    // Wire processAndDeliver: scheduler injects [ПЛАНИРОВЩИК] messages into
+    // the main conversation session, then delivers the agent's response to Telegram.
+    if (schedulerExecutor?.setProcessAndDeliverCallback) {
+        schedulerExecutor.setProcessAndDeliverCallback(async (userId: string, text: string) => {
+            ensureUser(userId, 'telegram');
+            const response = await processMessage(userId, text);
+            await sendMessage(bot, userId, response);
+            return response;
+        });
+        logger.info('main', 'process_and_deliver_callback_set');
+    }
+
+    // Wire lightweight processSystemEvent for reminders (fallback / evolution)
+    if (schedulerExecutor?.setSystemEventCallback && agentModule?.processSystemEvent) {
+        schedulerExecutor.setSystemEventCallback(agentModule.processSystemEvent as any);
+        logger.info('main', 'system_event_callback_set');
+    }
+
+    // Wire evolution callback into scheduler executor
+    const evolutionModule = await tryImport<{
+        runEvolution: (userId: string) => Promise<string | null>;
+    }>('./evolution/index.js');
+
+    if (evolutionModule?.runEvolution && schedulerExecutor) {
+        const setEv = (schedulerExecutor as unknown as Record<string, unknown>).setEvolutionCallback;
+        if (typeof setEv === 'function') {
+            (setEv as (fn: (userId: string) => Promise<string | null>) => void)(
+                evolutionModule.runEvolution,
+            );
+            logger.info('main', 'evolution_callback_set');
+        }
+    }
+
+    // Wire closeout callback into scheduler executor (silent session rotation)
+    const closeoutModule = await tryImport<{
+        runCloseout: (userId: string) => Promise<string | null>;
+    }>('./agent/closeout.js');
+
+    if (closeoutModule?.runCloseout && schedulerExecutor) {
+        const setCo = (schedulerExecutor as unknown as Record<string, unknown>).setCloseoutCallback;
+        if (typeof setCo === 'function') {
+            (setCo as (fn: (userId: string) => Promise<string | null>) => void)(
+                closeoutModule.runCloseout,
+            );
+            logger.info('main', 'closeout_callback_set');
+        }
+    }
+
+    // 10. Start scheduler
+    const schedulerModule = await tryImport<{
+        startScheduler: () => void;
+        stopScheduler: () => void;
+    }>('./scheduler/index.js');
+
+    if (schedulerModule?.startScheduler) {
+        schedulerModule.startScheduler();
+        logger.info('main', 'scheduler_started');
+    }
+
+    // 10b. Start heartbeat — LLM-free watchdog that notifies about failed tasks.
+    setHeartbeatSendCallback(async (userId: string, text: string) => {
+        await sendMessage(bot, userId, text);
+    });
+    startHeartbeat();
+    logger.info('main', 'heartbeat_started');
+
+    // 10c. Mattermost  realtime listener — только у инстансов с MM_* в env
+    // Упоминание/ЛС будит агента тем же путём, что [ПЛАНИРОВЩИК]:
+    // полный контекст сессии + доставка ответа владельцу в Telegram.
+    const mattermostModule = await tryImport<{
+        setMentionCallback: (fn: (eventText: string) => Promise<void>) => void;
+        startMattermostListener: (cfg: Config['mattermost']) => void;
+        stopMattermostListener: () => void;
+    }>('./mattermost/listener.js');
+
+    if (config.mattermost.enabled && config.mattermost.watchMentions && mattermostModule) {
+        const ownerId = config.telegram.allowedUserId;
+        const triageModule = await tryImport<{
+            triageEvent: (userId: string, eventText: string) => Promise<{
+                report: boolean; reason: string; bypassed: boolean;
+            }>;
+        }>('./mattermost/triage.js');
+
+        // Агент может промолчать: ответ ровно [SKIP] (или пустой) не уходит в TG.
+        const isSilent = (text: string): boolean => {
+            const t = text.trim();
+            return t.length === 0 || /^\[?\s*skip\s*\]?[.!]?$/i.test(t);
+        };
+
+        mattermostModule.setMentionCallback(async (eventText: string) => {
+            ensureUser(ownerId, 'telegram');
+
+            // Ступень 1 — дешёвая модель решает, стоит ли будить основную.
+            let prompt = eventText;
+            if (triageModule?.triageEvent) {
+                const verdict = await triageModule.triageEvent(ownerId, eventText);
+                if (!verdict.report) {
+                    logger.info('main', 'mattermost_event_triaged_out', { reason: verdict.reason });
+                    return;
+                }
+                if (!verdict.bypassed) {
+                    prompt = `${eventText}\n\nПервичная сортировка сочла это важным: ${verdict.reason}.`;
+                }
+            }
+
+            // Ступень 2 — основная модель разбирается в живой сессии.
+            const response = await processMessage(ownerId, prompt);
+            if (isSilent(response)) {
+                logger.info('main', 'mattermost_event_silent');
+                return;
+            }
+            await sendMessage(bot, ownerId, response);
+        });
+        mattermostModule.startMattermostListener(config.mattermost);
+        logger.info('main', 'mattermost_listener_started');
+    }
+
+    // 11. Init evolution (daily self-reflection)
+    const evolutionInitModule = await tryImport<{
+        initEvolution: (userId: string) => Promise<void>;
+    }>('./evolution/index.js');
+
+    if (evolutionInitModule?.initEvolution) {
+        try {
+            await evolutionInitModule.initEvolution(config.telegram.allowedUserId);
+            logger.info('main', 'evolution_initialized');
+        } catch (err) {
+            logger.error('main', 'evolution_init_error', { error: String(err) });
+        }
+    }
+
+    // 11b. Wire sub-agent processSystemEvent callback
+    if (agentModule?.processSystemEvent) {
+        const subagentsModule = await tryImport<{
+            setProcessSystemEvent: (fn: (params: { userId: string; prompt: string; context?: string; sessionKey?: string }) => Promise<string>) => void;
+        }>('./sessions/subagents.js');
+
+        if (subagentsModule?.setProcessSystemEvent) {
+            subagentsModule.setProcessSystemEvent(agentModule.processSystemEvent);
+            logger.info('main', 'subagent_callback_set');
+        }
+    }
+
+    // 11c. Wire evolution runner into Telegram /evolution command
+    if (evolutionModule?.runEvolution) {
+        const { setEvolutionRunner } = await import('./telegram/handlers.js');
+        setEvolutionRunner(evolutionModule.runEvolution);
+        logger.info('main', 'evolution_runner_wired');
+    }
+
+    // 11d. Wire interactive prompt send callback
+    const interactivePromptModule = await tryImport<{
+        initInteractivePrompt: () => void;
+        setSendInteractiveCallback: (fn: (userId: string, text: string, payload: unknown) => Promise<void>) => void;
+    }>('./skills/interactive-prompt.js');
+
+    if (interactivePromptModule) {
+        interactivePromptModule.initInteractivePrompt();
+
+        const { sendInteractiveMessage } = await import('./telegram/sender.js');
+        interactivePromptModule.setSendInteractiveCallback(async (userId, text, payload) => {
+            await sendInteractiveMessage(bot, userId, text, payload as any);
+        });
+        logger.info('main', 'interactive_prompt_initialized');
+    }
+
+    // 11e. Migrate existing messages to sessions
+    const sessionsModule = await tryImport<{
+        migrateExistingMessages: () => void;
+    }>('./sessions/index.js');
+
+    if (sessionsModule?.migrateExistingMessages) {
+        sessionsModule.migrateExistingMessages();
+    }
+
+    // 11f. Start session pruner (every 30 min, prune idle > 24h)
+    const sessionPruner = await tryImport<{
+        pruneIdleSessions: (maxIdleMs?: number) => number;
+    }>('./sessions/index.js');
+
+    let sessionPrunerTimer: ReturnType<typeof setInterval> | null = null;
+    if (sessionPruner?.pruneIdleSessions) {
+        sessionPrunerTimer = setInterval(() => {
+            sessionPruner.pruneIdleSessions();
+        }, 30 * 60 * 1000);
+        logger.info('main', 'session_pruner_started');
+    }
+
+    // 12. Start HTTP server
+    await startServer(config.server.port);
+    logger.info('main', 'server_started', { port: config.server.port });
+
+    // 14. Start Telegram bot (long-polling) — this blocks until bot.stop() is called
+    logger.info('main', 'startup_complete', {
+        port: config.server.port,
+        transport: config.llm.transport,
+        model: config.llm.transport === 'cli' ? config.llm.claudeModel : config.anthropic.model,
+    });
+
+    await startBot(bot);
+
+    // ── Graceful shutdown ──────────────────────────────────────
+    // Note: startBot registers its own SIGINT/SIGTERM handlers.
+    // We add cleanup for other subsystems here.
+    const shutdown = async () => {
+        logger.info('main', 'shutdown_begin');
+
+        // Stop config watcher
+        try {
+            const hotReload = await import('./config/hot-reload.js');
+            hotReload.stopConfigWatcher();
+        } catch {}
+
+        if (schedulerModule?.stopScheduler) {
+            schedulerModule.stopScheduler();
+        }
+
+        stopHeartbeat();
+
+        if (mattermostModule?.stopMattermostListener) {
+            mattermostModule.stopMattermostListener();
+        }
+
+        // Stop cache warmer
+        try {
+            const { stopCacheWarmer } = await import('./llm/cache-warmer.js');
+            stopCacheWarmer();
+        } catch {}
+        // Evolution has no persistent timer to stop
+
+        closeMemory();
+        await stopServer();
+        logger.info('main', 'shutdown_complete');
+    };
+
+    process.once('SIGINT', () => void shutdown());
+    process.once('SIGTERM', () => void shutdown());
+}
+
+// ---------------------------------------------------------------------------
+// Run
+// ---------------------------------------------------------------------------
+
+main().catch((err) => {
+    console.error('Fatal startup error:', err);
+    process.exit(1);
+});

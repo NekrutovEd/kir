@@ -1,0 +1,626 @@
+// ---------------------------------------------------------------------------
+// Skill Executor — routes tool calls to built-in handlers or dynamic skills
+// ---------------------------------------------------------------------------
+
+import { db } from '../db/index.js';
+import { logger } from '../logger.js';
+import { randomUUID } from 'node:crypto';
+import { searchMemory, saveMemory } from '../memory/index.js';
+import { getConfigOverride, getEffectiveConfig, setConfigOverride, reloadConfig } from '../config/hot-reload.js';
+import { isDangerousTool } from './approval.js';
+import { classifyTool, shouldRequestApproval } from './approval-classifier.js';
+import { isAllowedByAllowlist } from './approval-allowlist.js';
+import { requestApproval } from './approval-engine.js';
+import { runHooks } from './hooks.js';
+
+const COMP = 'skill-executor';
+
+// ---------------------------------------------------------------------------
+// Dynamic import helper — returns module or null if not available.
+// ---------------------------------------------------------------------------
+
+async function safeImport<T>(specifier: string): Promise<T | null> {
+    try {
+        return await import(specifier);
+    } catch {
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in handler registry
+// ---------------------------------------------------------------------------
+
+type ToolHandler = (params: Record<string, unknown>) => Promise<string> | string;
+
+const builtinHandlers = new Map<string, ToolHandler>();
+
+function registerBuiltin(name: string, handler: ToolHandler): void {
+    builtinHandlers.set(name, handler);
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Route a tool call to the appropriate handler and return the result as a string.
+ * Dangerous tools require user confirmation via the approval callback.
+ */
+export async function executeToolCall(name: string, input: unknown): Promise<string> {
+    const params = (input as Record<string, unknown>) ?? {};
+    const userId = (params.user_id as string) || '';
+    logger.debug(COMP, 'execute', { tool: name, input: params });
+
+    try {
+        // ── before_tool_call hooks ────────────────────────────────────
+        const beforeCtx = await runHooks('before_tool_call', {
+            userId,
+            toolName: name,
+            toolInput: params,
+        });
+
+        if (beforeCtx === null) {
+            logger.info(COMP, 'tool_blocked_by_hook', { tool: name });
+            return 'Выполнение заблокировано хуком';
+        }
+
+        // Hooks may have modified the input
+        const effectiveInput = beforeCtx.toolInput ?? params;
+
+        // ── Approval check ──────────────────────────────────────────
+        // For action-based tools, classify by tool:action pair
+        const action = (effectiveInput as Record<string, unknown>).action as string | undefined;
+        const classifyKey = action ? `${name}:${action}` : name;
+        const approvalClass = classifyTool(classifyKey);
+        const needsApproval = shouldRequestApproval(approvalClass);
+        const onAllowlist = needsApproval ? isAllowedByAllowlist(classifyKey) : false;
+
+        logger.info(COMP, 'approval_check', { tool: classifyKey, approvalClass, needsApproval, onAllowlist });
+
+        if (needsApproval && !onAllowlist) {
+            logger.info(COMP, 'requesting_approval', { tool: classifyKey, userId });
+            const decision = await requestApproval({
+                userId,
+                toolName: classifyKey,
+                toolInput: effectiveInput,
+                approvalClass,
+            });
+            logger.info(COMP, 'approval_decision', { tool: classifyKey, decision });
+            if (decision === 'deny') {
+                return JSON.stringify({ status: 'denied', message: 'User denied execution.' });
+            }
+        }
+
+        const handler = builtinHandlers.get(name);
+        if (handler) {
+            const result = await handler(effectiveInput as Record<string, unknown>);
+
+            // ── after_tool_call hooks ─────────────────────────────────
+            const afterCtx = await runHooks('after_tool_call', {
+                userId,
+                toolName: name,
+                toolResult: result,
+            });
+
+            if (afterCtx === null) {
+                return result;
+            }
+
+            return afterCtx.toolResult ?? result;
+        }
+
+        logger.warn(COMP, 'unknown_tool', { tool: name });
+        return JSON.stringify({ status: 'error', message: `Unknown tool: ${name}` });
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error(COMP, 'tool_error', { tool: name, error: message });
+        return JSON.stringify({ status: 'error', message });
+    }
+}
+
+// ===========================================================================
+// BUILT-IN TOOL HANDLERS
+// ===========================================================================
+
+// ── Deferred Tasks ────────────────────────────────────────────────────────
+
+registerBuiltin('deferred_task', (params) => {
+    const action = params.action as string;
+    const userId = params.user_id as string;
+    if (!userId) return JSON.stringify({ status: 'error', message: 'user_id missing.' });
+
+    switch (action) {
+        case 'create': {
+            const id = randomUUID();
+            const fireAt = params.fire_at as string;
+            let type = 'prompt';
+            const deliverTo = (params.deliver_to as string) || 'user';
+            const context = (params.context as string) || '';
+            const recurrenceCron = (params.recurrence_cron as string) || null;
+
+            let payload: string;
+            const rawPayload = params.payload;
+            if (typeof rawPayload === 'string') {
+                payload = JSON.stringify({ prompt: rawPayload });
+            } else if (typeof rawPayload === 'object' && rawPayload !== null) {
+                const payloadObj = rawPayload as Record<string, unknown>;
+                if (!payloadObj.prompt) {
+                    const textValue = payloadObj.text ?? payloadObj.message ?? payloadObj.content;
+                    if (typeof textValue === 'string') {
+                        payload = JSON.stringify({ prompt: textValue });
+                    } else {
+                        payload = JSON.stringify(payloadObj);
+                    }
+                } else {
+                    payload = JSON.stringify(payloadObj);
+                }
+            } else {
+                payload = JSON.stringify({ prompt: String(rawPayload ?? '') });
+            }
+
+            db.run(
+                `INSERT INTO deferred_tasks (id, user_id, fire_at, type, payload, context, source, deliver_to, recurrence_cron)
+                 VALUES (?, ?, ?, ?, ?, ?, 'agent', ?, ?)`,
+                id, userId, fireAt, type, payload, context, deliverTo, recurrenceCron,
+            );
+
+            logger.info(COMP, 'task_created', { id, fire_at: fireAt, type, user_id: userId });
+            return JSON.stringify({ status: 'ok', task_id: id, fire_at: fireAt, type });
+        }
+
+        case 'list': {
+            const status = (params.status as string) || 'scheduled';
+            const tasks = db.all<{
+                id: string; fire_at: string; type: string; payload: string;
+                status: string; context: string | null; recurrence_cron: string | null;
+            }>(
+                `SELECT id, fire_at, type, payload, status, context, recurrence_cron
+                 FROM deferred_tasks
+                 WHERE user_id = ? AND status = ? AND (context IS NULL OR context != 'evolution')
+                 ORDER BY fire_at ASC`,
+                userId, status,
+            );
+            return JSON.stringify({ status: 'ok', tasks, count: tasks.length });
+        }
+
+        case 'cancel': {
+            const taskId = params.task_id as string;
+            const task = db.get<{ context: string | null }>(
+                `SELECT context FROM deferred_tasks WHERE id = ?`, taskId,
+            );
+            if (task?.context === 'evolution') {
+                return JSON.stringify({ status: 'error', message: 'System tasks cannot be cancelled.' });
+            }
+            const result = db.run(
+                `UPDATE deferred_tasks SET status = 'cancelled' WHERE id = ? AND status = 'scheduled'`,
+                taskId,
+            );
+            if (result.changes === 0) {
+                return JSON.stringify({ status: 'error', message: 'Task not found or already completed/cancelled.' });
+            }
+            logger.info(COMP, 'task_cancelled', { task_id: taskId });
+            return JSON.stringify({ status: 'ok', task_id: taskId });
+        }
+
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Memory ───────────────────────────────────────────────────────────────
+
+registerBuiltin('memory', (params) => {
+    const action = params.action as string;
+
+    switch (action) {
+        case 'search': {
+            const query = params.query as string;
+            if (!query) return JSON.stringify({ status: 'error', message: 'Query required.' });
+            const result = searchMemory(query, undefined, params.wing as string | undefined, params.room as string | undefined);
+            return JSON.stringify({ status: 'ok', result });
+        }
+        case 'save': {
+            const content = params.content as string;
+            if (!content) return JSON.stringify({ status: 'error', message: 'Content required.' });
+            saveMemory(content, params.category as string | undefined, params.wing as string | undefined, params.room as string | undefined);
+            return JSON.stringify({ status: 'ok', message: 'Saved.' });
+        }
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Knowledge Graph ─────────────────────────────────────────────────────
+
+registerBuiltin('kg', async (params) => {
+    const mod = await safeImport<{
+        initKnowledgeGraph: (d: import('better-sqlite3').Database) => void;
+        addTriple: (d: import('better-sqlite3').Database, s: string, p: string, o: string, opts?: { validFrom?: string; validTo?: string; confidence?: number; source?: string; properties?: Record<string, unknown> }) => string;
+        queryEntity: (d: import('better-sqlite3').Database, name: string, opts?: { asOf?: string }) => unknown[];
+        invalidate: (d: import('better-sqlite3').Database, s: string, p: string, o: string, endedAt: string) => boolean;
+        timeline: (d: import('better-sqlite3').Database, name: string) => unknown[];
+        getDateRelevantFacts: (d: import('better-sqlite3').Database, targetDate: string, windowDays?: number) => unknown[];
+    }>('../memory/knowledge-graph.js');
+    if (!mod) return JSON.stringify({ status: 'error', message: 'Knowledge graph unavailable.' });
+
+    const memMod = await safeImport<{ getMemoryDb: () => import('better-sqlite3').Database | null }>('../memory/index.js');
+    const memDb = memMod?.getMemoryDb?.();
+    if (!memDb) return JSON.stringify({ status: 'error', message: 'Memory DB not initialized.' });
+
+    mod.initKnowledgeGraph(memDb);
+    const action = params.action as string;
+
+    switch (action) {
+        case 'add': {
+            const s = params.subject as string, p = params.predicate as string, o = params.object as string;
+            if (!s || !p || !o) return JSON.stringify({ status: 'error', message: 'subject, predicate, object required.' });
+
+            // Build properties from date-anchor params
+            const properties: Record<string, unknown> = {};
+            if (params.anchor_date) properties.anchor_date = params.anchor_date;
+            if (params.date_type) properties.date_type = params.date_type;
+            if (params.range_end) properties.range_end = params.range_end;
+
+            const id = mod.addTriple(memDb, s, p, o, {
+                validFrom: params.valid_from as string | undefined,
+                validTo: params.valid_to as string | undefined,
+                confidence: params.confidence as number | undefined,
+                properties: Object.keys(properties).length > 0 ? properties : undefined,
+            });
+            return JSON.stringify({ status: 'ok', triple_id: id });
+        }
+        case 'query': {
+            const name = params.name as string;
+            if (!name) return JSON.stringify({ status: 'error', message: 'name required.' });
+            return JSON.stringify({ status: 'ok', results: mod.queryEntity(memDb, name, { asOf: params.as_of as string | undefined }) });
+        }
+        case 'invalidate': {
+            const s = params.subject as string, p = params.predicate as string, o = params.object as string, e = params.ended_at as string;
+            if (!s || !p || !o || !e) return JSON.stringify({ status: 'error', message: 'subject, predicate, object, ended_at required.' });
+            return JSON.stringify({ status: mod.invalidate(memDb, s, p, o, e) ? 'ok' : 'not_found' });
+        }
+        case 'timeline': {
+            const name = params.name as string;
+            if (!name) return JSON.stringify({ status: 'error', message: 'name required.' });
+            return JSON.stringify({ status: 'ok', results: mod.timeline(memDb, name) });
+        }
+        case 'today': {
+            // Default: today in Moscow timezone
+            const nowMoscow = new Date(Date.now() + 3 * 3600_000);
+            const defaultDate = nowMoscow.toISOString().slice(0, 10);
+            const targetDate = (params.target_date as string) || defaultDate;
+            const windowDays = typeof params.window_days === 'number' ? params.window_days : 0;
+            const facts = mod.getDateRelevantFacts(memDb, targetDate, windowDays);
+            return JSON.stringify({ status: 'ok', date: targetDate, window_days: windowDays, count: facts.length, facts });
+        }
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Memory Tunnels ──────────────────────────────────────────────────────
+
+registerBuiltin('memory_tunnels', async (params) => {
+    const mod = await safeImport<{
+        findTunnels: (d: import('better-sqlite3').Database, wingA?: string, wingB?: string) => unknown[];
+        traverse: (d: import('better-sqlite3').Database, startRoom: string, maxHops?: number) => unknown[];
+    }>('../memory/tunnels.js');
+    if (!mod) return JSON.stringify({ status: 'error', message: 'Tunnels module unavailable.' });
+
+    const memMod = await safeImport<{ getMemoryDb: () => import('better-sqlite3').Database | null }>('../memory/index.js');
+    const memDb = memMod?.getMemoryDb?.();
+    if (!memDb) return JSON.stringify({ status: 'error', message: 'Memory DB not initialized.' });
+
+    const action = params.action as string;
+    switch (action) {
+        case 'find':
+            return JSON.stringify({ status: 'ok', tunnels: mod.findTunnels(memDb, params.wing_a as string | undefined, params.wing_b as string | undefined) });
+        case 'traverse': {
+            const room = params.room as string;
+            if (!room) return JSON.stringify({ status: 'error', message: 'room required.' });
+            return JSON.stringify({ status: 'ok', traversal: mod.traverse(memDb, room, (params.max_hops as number) ?? 2) });
+        }
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Config ──────────────────────────────────────────────────────────────
+
+/**
+ * Ключи, значения которых агент может прочитать через `config(get)`.
+ * Всё, чего здесь нет, считается потенциально секретным и не выдаётся —
+ * fail-closed, чтобы новая переменная не утекла по недосмотру.
+ */
+const CONFIG_READABLE_KEYS = new Set([
+    'LLM_TRANSPORT', 'CLAUDE_MODEL', 'CLAUDE_MODEL_FALLBACK', 'KIR_EFFORT',
+    'SESSION_IDLE_HOURS', 'TZ', 'SERVER_PORT', 'LOG_LEVEL',
+    'MM_URL', 'MM_READ_ONLY', 'MM_TRIAGE_MODEL', 'MM_BATCH_SECONDS',
+    'MM_WATCH_MENTIONS', 'MM_OWNER_NAME',
+    'JIRA_URL', 'JIRA_WRITE_PROJECTS', 'JIRA_READ_ONLY', 'JIRA_PROJECTS_FILTER',
+    'STT_PROVIDER', 'STT_MAX_DURATION_SEC',
+]);
+
+registerBuiltin('config', (params) => {
+    const action = params.action as string;
+
+    switch (action) {
+        case 'get': {
+            const key = params.key as string | undefined;
+            if (key) {
+                // Белый список, а не чёрный: раньше сюда уходило любое значение
+                // из process.env — то есть токены Telegram, Mattermost, Jira и
+                // ключ шифрования выдавались по запросу без подтверждения.
+                // Достаточно было подсунуть агенту нужный текст в чужом
+                // сообщении. Отдаём только заведомо несекретные ключи.
+                if (!CONFIG_READABLE_KEYS.has(key)) {
+                    return JSON.stringify({
+                        status: 'error',
+                        key,
+                        message: 'Значение этого ключа не выдаётся: он может содержать секрет. '
+                            + `Читаются только: ${[...CONFIG_READABLE_KEYS].join(', ')}.`,
+                    });
+                }
+                const value = getConfigOverride(key) ?? process.env[key];
+                return JSON.stringify({ status: 'ok', key, value: value ?? null });
+            }
+            const config = getEffectiveConfig();
+            const interesting = Object.entries(config)
+                .filter(([k]) => k.startsWith('ANTHROPIC_') || k.startsWith('CLAUDE_') || k.startsWith('TELEGRAM_') || k === 'LLM_TRANSPORT' || k === 'SESSION_IDLE_HOURS' || k === 'TZ' || k === 'SERVER_PORT')
+                .reduce((acc, [k, v]) => { acc[k] = v; return acc; }, {} as Record<string, string>);
+            return JSON.stringify({ status: 'ok', config: interesting });
+        }
+        case 'set': {
+            const key = params.key as string, value = params.value as string;
+            if (!key || !value) return JSON.stringify({ status: 'error', message: 'key and value required.' });
+            setConfigOverride(key, value);
+            return JSON.stringify({ status: 'ok', key, message: `${key} updated.` });
+        }
+        case 'reload': {
+            const result = reloadConfig();
+            return JSON.stringify({ status: 'ok', ...result });
+        }
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Mattermost watchlist ────────────────────────────────────────────────
+// Каналы и треды Mattermost, которые слушаются целиком. Правит сам агент.
+
+registerBuiltin('mm_watch', async (params) => {
+    const action = params.action as string;
+    const mod = await safeImport<typeof import('../mattermost/watchlist.js')>('../mattermost/watchlist.js');
+    if (!mod) return JSON.stringify({ status: 'error', message: 'Mattermost watchlist unavailable.' });
+
+    const channelId = (params.channel_id as string | undefined)?.trim();
+    const rootId = (params.root_id as string | undefined)?.trim();
+
+    switch (action) {
+        case 'list': {
+            const list = mod.getWatchlist();
+            return JSON.stringify({ status: 'ok', ...list });
+        }
+        case 'watch_channel': {
+            if (!channelId) return JSON.stringify({ status: 'error', message: 'channel_id required.' });
+            const added = mod.watchChannel(channelId, params.name as string | undefined, params.reason as string | undefined);
+            return JSON.stringify({
+                status: 'ok',
+                message: added ? 'Канал под наблюдением.' : 'Канал уже был в списке.',
+                channels: mod.getWatchlist().channels.length,
+            });
+        }
+        case 'unwatch_channel': {
+            if (!channelId) return JSON.stringify({ status: 'error', message: 'channel_id required.' });
+            const removed = mod.unwatchChannel(channelId);
+            return JSON.stringify({
+                status: 'ok',
+                message: removed ? 'Канал снят с наблюдения.' : 'Такого канала в списке не было.',
+            });
+        }
+        case 'watch_thread': {
+            if (!rootId) return JSON.stringify({ status: 'error', message: 'root_id required.' });
+            const added = mod.watchThread(rootId, channelId, params.label as string | undefined);
+            return JSON.stringify({
+                status: 'ok',
+                message: added ? 'Тред под наблюдением (14 дней без активности — снимается сам).' : 'Тред уже был в списке.',
+                threads: mod.getWatchlist().threads.length,
+            });
+        }
+        case 'unwatch_thread': {
+            if (!rootId) return JSON.stringify({ status: 'error', message: 'root_id required.' });
+            const removed = mod.unwatchThread(rootId);
+            return JSON.stringify({
+                status: 'ok',
+                message: removed ? 'Тред снят с наблюдения.' : 'Такого треда в списке не было.',
+            });
+        }
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Sessions ────────────────────────────────────────────────────────────
+
+registerBuiltin('session', async (params) => {
+    const action = params.action as string;
+    const userId = params.user_id as string;
+
+    switch (action) {
+        case 'spawn': {
+            const mod = await safeImport<{
+                spawnSubagent: (p: { userId: string; parentSessionKey: string; task: string; label?: string; timeoutSeconds?: number }) => Promise<unknown>;
+            }>('../sessions/subagents.js');
+            if (!mod?.spawnSubagent) return JSON.stringify({ status: 'error', message: 'Subagent module unavailable.' });
+            const sessionsMod = await safeImport<{ getActiveSessionKey: (uid: string) => string }>('../sessions/index.js');
+            const parentKey = sessionsMod?.getActiveSessionKey?.(userId) ?? `tg:${userId}:main`;
+            try {
+                const record = await mod.spawnSubagent({
+                    userId, parentSessionKey: parentKey,
+                    task: params.task as string,
+                    label: params.label as string | undefined,
+                    timeoutSeconds: params.timeout_seconds as number | undefined,
+                });
+                return JSON.stringify({ status: 'ok', record });
+            } catch (err) {
+                return JSON.stringify({ status: 'error', message: String(err) });
+            }
+        }
+
+        case 'send': {
+            const mod = await safeImport<{
+                sendToSession: (p: { userId: string; targetSessionKey: string; message: string; waitForReply?: boolean }) => Promise<string>;
+            }>('../sessions/subagents.js');
+            if (!mod?.sendToSession) return JSON.stringify({ status: 'error', message: 'Subagent module unavailable.' });
+            const sessionsMod = await safeImport<{ buildSessionKey: (uid: string, label: string) => string }>('../sessions/index.js');
+            const targetKey = sessionsMod?.buildSessionKey?.(userId, params.target_session as string) ?? `tg:${userId}:${params.target_session}`;
+            try {
+                const result = await mod.sendToSession({
+                    userId, targetSessionKey: targetKey,
+                    message: params.message as string,
+                    waitForReply: params.wait_for_reply as boolean | undefined,
+                });
+                return JSON.stringify({ status: 'ok', result });
+            } catch (err) {
+                return JSON.stringify({ status: 'error', message: String(err) });
+            }
+        }
+
+        case 'list': {
+            const mod = await safeImport<{
+                listSubagentRuns: (parentKey: string) => unknown[];
+            }>('../sessions/subagents.js');
+            if (!mod?.listSubagentRuns) return JSON.stringify({ status: 'error', message: 'Subagent module unavailable.' });
+            const sessionsMod = await safeImport<{ getActiveSessionKey: (uid: string) => string }>('../sessions/index.js');
+            const parentKey = sessionsMod?.getActiveSessionKey?.(userId) ?? `tg:${userId}:main`;
+            return JSON.stringify({ status: 'ok', runs: mod.listSubagentRuns(parentKey) });
+        }
+
+        case 'kill': {
+            const mod = await safeImport<{
+                killSubagent: (runId: string) => boolean;
+            }>('../sessions/subagents.js');
+            if (!mod?.killSubagent) return JSON.stringify({ status: 'error', message: 'Subagent module unavailable.' });
+            const killed = mod.killSubagent(params.run_id as string);
+            return JSON.stringify({ status: killed ? 'ok' : 'error', message: killed ? 'Killed.' : 'Not found.' });
+        }
+
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
+
+// ── Interactive prompt ──────────────────────────────────────────────────
+
+registerBuiltin('interactive_prompt', async (params) => {
+    const mod = await safeImport<{
+        executeInteractivePrompt: (params: {
+            prompt_text: string; buttons: Array<{ label: string; value: string }>;
+            timeout_seconds?: number; user_id: string;
+        }) => Promise<string>;
+    }>('./interactive-prompt.js');
+    if (!mod?.executeInteractivePrompt) return JSON.stringify({ status: 'error', message: 'Interactive prompt unavailable.' });
+    return await mod.executeInteractivePrompt({
+        prompt_text: params.prompt_text as string,
+        buttons: params.buttons as Array<{ label: string; value: string }>,
+        timeout_seconds: params.timeout_seconds as number | undefined,
+        user_id: params.user_id as string,
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Workspace file tools
+// ---------------------------------------------------------------------------
+
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync, realpathSync } from 'node:fs';
+import { join, resolve, normalize, dirname, sep } from 'node:path';
+
+const WORKSPACE_DIR = process.env.WORKSPACE_PATH || './workspace';
+
+function safeResolvePath(relativePath: string): string | null {
+    const absWorkspace = resolve(WORKSPACE_DIR);
+    const absTarget = resolve(join(WORKSPACE_DIR, normalize(relativePath)));
+
+    // Сравнение с разделителем на конце: без него путь «../workspace-evil/x»
+    // прошёл бы проверку, потому что startsWith('/app/workspace') для него
+    // истинно. Сам каталог workspace тоже валиден.
+    if (absTarget !== absWorkspace && !absTarget.startsWith(absWorkspace + sep)) {
+        return null;
+    }
+
+    // Симлинк внутри workspace может указывать наружу, поэтому проверяем и
+    // реальный путь. Если самого workspace ещё нет (первый запуск), проверять
+    // нечего — префикса выше достаточно.
+    if (!existsSync(absWorkspace)) return absTarget;
+    const realWorkspace = realpathSync(absWorkspace);
+
+    // Для ещё не существующих файлов (запись) разыменовываем ближайший
+    // существующий каталог-предок, поднимаясь не выше самого workspace.
+    let probe = absTarget;
+    while (probe !== absWorkspace && !existsSync(probe)) {
+        const parent = dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+    }
+    const realProbe = existsSync(probe) ? realpathSync(probe) : realWorkspace;
+    if (realProbe !== realWorkspace && !realProbe.startsWith(realWorkspace + sep)) {
+        return null;
+    }
+
+    return absTarget;
+}
+
+registerBuiltin('file', (params) => {
+    const action = params.action as string;
+    const relPath = (params.path as string) || '';
+
+    switch (action) {
+        case 'read': {
+            const absPath = safeResolvePath(relPath);
+            if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
+            try {
+                return JSON.stringify({ status: 'ok', path: relPath, content: readFileSync(absPath, 'utf-8') });
+            } catch (err) {
+                return JSON.stringify({ status: 'error', message: `Read failed: ${(err as Error).message}` });
+            }
+        }
+
+        case 'write': {
+            const content = (params.content as string) ?? '';
+            const absPath = safeResolvePath(relPath);
+            if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
+            try {
+                const dir = dirname(absPath);
+                if (dir) mkdirSync(dir, { recursive: true });
+                writeFileSync(absPath, content, 'utf-8');
+                logger.info(COMP, 'file_written', { path: relPath, size: content.length });
+                return JSON.stringify({ status: 'ok', path: relPath, size: content.length });
+            } catch (err) {
+                return JSON.stringify({ status: 'error', message: `Write failed: ${(err as Error).message}` });
+            }
+        }
+
+        case 'list': {
+            const absPath = safeResolvePath(relPath);
+            if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
+            try {
+                if (!existsSync(absPath)) return JSON.stringify({ status: 'error', message: 'Directory not found.' });
+                const entries = readdirSync(absPath).map(name => {
+                    try {
+                        const st = statSync(join(absPath, name));
+                        return { name, type: st.isDirectory() ? 'dir' : 'file', size: st.size };
+                    } catch {
+                        return { name, type: 'unknown', size: 0 };
+                    }
+                });
+                return JSON.stringify({ status: 'ok', path: relPath || '.', entries });
+            } catch (err) {
+                return JSON.stringify({ status: 'error', message: `Error: ${(err as Error).message}` });
+            }
+        }
+
+        default:
+            return JSON.stringify({ status: 'error', message: `Unknown action: ${action}` });
+    }
+});
