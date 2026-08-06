@@ -30,6 +30,14 @@ COPY config/ ./config/
 # so it lives on the mounted volume and survives restarts (enables session resume).
 ENV CLAUDE_CONFIG_DIR=/app/data/claude
 
+# Работаем не от root: любое RCE в зависимостях иначе даёт uid 0 внутри
+# контейнера, а при network_mode: host — ещё и в сетевом пространстве машины.
+# ВНИМАНИЕ при обновлении работающей установки: смонтированные data/ и
+# workspace/ должны принадлежать этому пользователю, иначе контейнер не
+# запишет ни базу, ни файлы личности. См. .infra/deploy.md.
+RUN chown -R node:node /app
+USER node
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \

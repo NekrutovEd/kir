@@ -448,8 +448,6 @@ export async function handleHelp(ctx: Context): Promise<void> {
         '/help — Показать эту справку',
         '/status — Статус системы (аптайм, задачи, память)',
         '/tasks — Список запланированных задач',
-        '/export — Экспорт данных в JSON',
-        '/delete — Удалить все данные',
         '/evolution — Запустить эволюцию агента вручную',
         '/model — Выбрать модель (Haiku / Sonnet / Opus / Fable 5)',
         '/effort — Глубина рассуждений (low … max)',

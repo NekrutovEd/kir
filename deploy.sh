@@ -62,6 +62,10 @@ mkdir -p workspace
 for tpl in templates/*-workspace; do
     [ -d "$tpl" ] || continue
     name=$(basename "$tpl" -workspace)
+    # default-workspace — заготовки для основного экземпляра (./workspace),
+    # их раскладывает сам процесс при старте. Отдельный instances/default/
+    # создавать не нужно.
+    [ "$name" = "default" ] && continue
     mkdir -p "instances/$name/data" "instances/$name/workspace"
     # Личность копируем только если её ещё нет: агент правит SOUL.md сам,
     # и деплой не должен затирать его эволюцию.

@@ -300,7 +300,19 @@ export async function runEvolution(userId: string): Promise<string | null> {
     logger.info(COMP, 'run_start', { userId, since: sinceIso });
 
     // Load day's messages (final text only — that's what's stored in DB)
-    const messages = loadDayMessages(userId, sinceIso);
+    let messages = loadDayMessages(userId, sinceIso);
+
+    // Из обучающей выборки вырезаем события мессенджера: там дословный текст,
+    // написанный посторонними. Иначе чужая фраза попадает в суточный разбор,
+    // а из него — в RULES.md как новое правило поведения. Это закрепление
+    // инъекции, которое ни на одном шаге не выглядит атакой.
+    const beforeFilter = messages.length;
+    messages = messages.filter((m) => !/\[MATTERMOST\]|ЧУЖОГО ТЕКСТА/.test(m.content ?? ''));
+    if (messages.length !== beforeFilter) {
+        logger.info(COMP, 'untrusted_excluded', {
+            dropped: beforeFilter - messages.length,
+        });
+    }
 
     if (messages.length === 0) {
         logger.info(COMP, 'skip_no_messages', { userId });

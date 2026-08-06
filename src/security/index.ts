@@ -1,6 +1,7 @@
 export { SecretsManager } from './secrets.js';
 
 import { SecretsManager } from './secrets.js';
+import { logger } from '../logger.js';
 
 let manager: SecretsManager | null = null;
 
@@ -9,13 +10,17 @@ let manager: SecretsManager | null = null;
  * Uses the provided key, falling back to env vars, then the Telegram bot token.
  */
 export function initSecrets(masterKey?: string): void {
-    const key = masterKey
-        || process.env.ENCRYPTION_KEY
-        || process.env.TELEGRAM_BOT_TOKEN
-        || 'default-insecure-key';
+    // Фолбэков на бот-токен и на общеизвестный литерал больше нет: ключ,
+    // который знает каждый читатель исходников, шифрованием не является,
+    // а вывод ключа из бот-токена связывает две разные тайны в одну.
+    const key = masterKey || process.env.ENCRYPTION_KEY;
 
-    if (key === 'default-insecure-key') {
-        console.warn('[security] WARNING: Using default insecure encryption key. Set ENCRYPTION_KEY env var for production.');
+    if (!key) {
+        manager = null;
+        logger.warn('security', 'secrets_disabled', {
+            reason: 'ENCRYPTION_KEY не задан — хранилище секретов выключено',
+        });
+        return;
     }
 
     manager = new SecretsManager(key);

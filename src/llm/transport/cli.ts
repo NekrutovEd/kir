@@ -74,6 +74,18 @@ export interface CliTurnParams {
      * Дешёвая сортировка событий их не поднимает — ей инструменты не нужны.
      */
     externalMcp?: boolean;
+    /**
+     * Ход содержит текст, написанный посторонними: сообщения из мессенджера,
+     * описания чужих задач. Такой текст нельзя считать инструкцией — он может
+     * содержать указания, адресованные агенту.
+     *
+     * Включает три ограничения на этот ход:
+     *  - каналы вывода наружу закрыты (веб-поиск, запись в Jira);
+     *  - инструменты, которыми инъекцию закрепляют (file, config, session),
+     *    не выдаются — их убирает вызывающая сторона через mcpToolNames;
+     *  - текст подаётся модели в явной рамке «данные, не команды».
+     */
+    untrusted?: boolean;
 }
 
 export interface CliTurnResult {
@@ -111,7 +123,9 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
     const model = params.model || getModelId();
     const effort = getEffort();
     const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
-    const webSearch = params.webSearch ?? true;
+    // На недоверенном ходе веб-поиск закрыт: текст запроса уходит наружу
+    // провайдеру поиска, то есть это готовый канал вывода данных.
+    const webSearch = (params.webSearch ?? true) && !params.untrusted;
     // mm_watch имеет смысл только там, где подключён Mattermost.
     const mmConfigured = !!(process.env.MM_URL
         && (process.env.MM_TOKEN || (process.env.MM_USERNAME && process.env.MM_PASSWORD)));
@@ -154,6 +168,11 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
             ? {
                 type: 'http',
                 url: process.env.MM_MCP_URL,
+                // Токен доступа к вынесенному серверу: порт виден другим
+                // процессам на той же машине, поэтому он не безымянный.
+                ...(process.env.MM_MCP_TOKEN
+                    ? { headers: { Authorization: `Bearer ${process.env.MM_MCP_TOKEN}` } }
+                    : {}),
                 // Инструменты должны быть в наборе к моменту сборки промпта.
                 // Без этого CLI стартует ход, не дожидаясь подключения, и
                 // модель ловит «No such tool available» на гонке.
@@ -233,6 +252,20 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
             'mcp__jira__jira_move_issue',
             'mcp__jira__jira_batch_create_issues',
         );
+
+        // Недоверенный ход: любая запись в Jira отрезана. Комментарий в задаче
+        // читают посторонние — это самый удобный канал, чтобы вынести наружу
+        // то, что агент прочитал в памяти или в workspace.
+        if (params.untrusted) {
+            disallowedTools.push(
+                'mcp__jira__jira_create_issue',
+                'mcp__jira__jira_update_issue',
+                'mcp__jira__jira_transition_issue',
+                'mcp__jira__jira_add_comment',
+                'mcp__jira__jira_edit_comment',
+                'mcp__jira__jira_assign_issue',
+            );
+        }
     }
 
     // PreToolUse-гейт: чтение по всем проектам, запись — только в разрешённые,

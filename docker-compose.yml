@@ -79,6 +79,9 @@ services:
     environment:
       MM_MCP_PORT: "9100"
       MM_MCP_HOST: "127.0.0.1"
+      # Берётся из env-файла экземпляра. Без него сервер работает в режиме
+      # совместимости — то есть открыт всем процессам машины.
+      MM_MCP_TOKEN: "${MM_MCP_TOKEN:-}"
     command: ["node", "dist/mcp/mattermost-http.js"]
     network_mode: host
     profiles: ["mcp"]

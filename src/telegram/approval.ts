@@ -3,6 +3,7 @@
 // Sends inline keyboard for dangerous/unknown tool confirmations.
 // ---------------------------------------------------------------------------
 
+import { createHash } from 'node:crypto';
 import type { Bot } from 'grammy';
 import { InlineKeyboard } from 'grammy';
 import { logger } from '../logger.js';
@@ -36,8 +37,16 @@ function buildApprovalMessage(request: ApprovalRequest): string {
     const label = TOOL_LABELS[request.toolName] ?? `Выполнение инструмента «${request.toolName}»`;
     const paramsPreview = JSON.stringify(request.toolInput).slice(0, 200);
 
+    // Короткий отпечаток запроса. Агент умеет нарисовать похожий диалог через
+    // interactive_prompt, но этого значения он не знает: оно выводится из id
+    // запроса, который модели не показывают. Диалог без метки — подделка.
+    const mark = createHash('sha256')
+        .update(request.id ?? `${request.toolName}:${request.userId}`)
+        .digest('hex')
+        .slice(0, 6);
+
     return [
-        `⚠️ Требуется подтверждение`,
+        `⚠️ Требуется подтверждение · #${mark}`,
         ``,
         `Действие: ${label}`,
         `Класс: ${request.approvalClass}`,

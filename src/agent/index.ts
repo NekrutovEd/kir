@@ -581,11 +581,34 @@ async function withUserLock<T>(userId: string, fn: () => Promise<T>): Promise<T>
     }
 }
 
+export interface ProcessMessageOptions {
+    /**
+     * Текст написан посторонними (сообщения мессенджера, чужие задачи), а не
+     * владельцем. Такой ход идёт с урезанным набором инструментов и закрытыми
+     * каналами вывода наружу — см. `untrusted` в CliTurnParams.
+     */
+    untrusted?: boolean;
+}
+
+/**
+ * Инструменты, доступные на недоверенном ходе. Убраны те, которыми инъекцию
+ * закрепляют или выносят данные:
+ *   file    — запись в SOUL.md / RULES.md / навыки, то есть в собственный промпт;
+ *   config  — чтение настроек;
+ *   session — порождение подагентов с полным набором инструментов.
+ * Чтение памяти и подписки на каналы оставлены: без них разбор события теряет
+ * смысл, а сами по себе они наружу ничего не отдают.
+ */
+const UNTRUSTED_TOOL_NAMES: readonly KirMcpToolName[] = [
+    'memory', 'kg', 'memory_tunnels', 'deferred_task', 'mm_watch', 'interactive_prompt',
+];
+
 export async function processMessage(
     userId: string,
     text: string,
+    opts?: ProcessMessageOptions,
 ): Promise<string> {
-    return withUserLock(userId, () => _processMessage(userId, text));
+    return withUserLock(userId, () => _processMessage(userId, text, opts));
 }
 
 /**
@@ -600,6 +623,7 @@ async function _processMessageCli(
     userId: string,
     text: string,
     sessionKey: string,
+    opts?: ProcessMessageOptions,
 ): Promise<string> {
     // Rotate the CLI session first (idle/day change) so this turn resumes the
     // correct session (or starts fresh) and the closed period gets summarized.
@@ -626,6 +650,8 @@ async function _processMessageCli(
             userText: text,
             resumeSessionId,
             model: getCliModel(),
+            untrusted: opts?.untrusted,
+            mcpToolNames: opts?.untrusted ? UNTRUSTED_TOOL_NAMES : undefined,
         });
     } catch (err) {
         if (!resumeSessionId) throw err;
@@ -642,6 +668,8 @@ async function _processMessageCli(
             systemPrompt: ctx.systemPrompt,
             userText: text,
             model: getCliModel(),
+            untrusted: opts?.untrusted,
+            mcpToolNames: opts?.untrusted ? UNTRUSTED_TOOL_NAMES : undefined,
         });
     }
 
@@ -677,10 +705,12 @@ async function _processMessageCli(
 async function _processMessage(
     userId: string,
     text: string,
+    opts?: ProcessMessageOptions,
 ): Promise<string> {
     logger.info(COMP, 'process_message_start', {
         user_id: userId,
         text_length: text.length,
+        untrusted: !!opts?.untrusted,
     });
 
     try {
@@ -692,7 +722,7 @@ async function _processMessage(
         // We only build the system prompt, resume the CLI session, and log
         // the exchange into `messages` (for evolution + closeout).
         if (getTransport() === 'cli') {
-            return await _processMessageCli(userId, text, sessionKey);
+            return await _processMessageCli(userId, text, sessionKey, opts);
         }
 
         // ── 1. Load conversation history (summary + messages after cutoff) ──

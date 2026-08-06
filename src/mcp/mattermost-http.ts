@@ -27,6 +27,26 @@ import { registerMiscTools } from 'mattermost-mcp/dist/tools/misc.js';
 const PORT = parseInt(process.env.MM_MCP_PORT || '9100', 10);
 const HOST = process.env.MM_MCP_HOST || '127.0.0.1';
 
+// Токен доступа. Привязки к 127.0.0.1 недостаточно: при network_mode: host это
+// loopback самой машины, а не контейнера, — его видит каждый процесс на хосте,
+// включая соседние проекты. Без токена любой из них читает всю переписку
+// владельца и пишет от его имени, потому что сервер логинится сам.
+const AUTH_TOKEN = process.env.MM_MCP_TOKEN || '';
+
+function isAuthorized(req: IncomingMessage): boolean {
+    if (!AUTH_TOKEN) return true; // токен не задан — режим совместимости
+    const header = req.headers.authorization ?? '';
+    const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (provided.length !== AUTH_TOKEN.length) return false;
+    // Сравнение постоянного времени: длина уже совпала, разряды сверяем без
+    // раннего выхода, чтобы по времени ответа нельзя было подобрать токен.
+    let diff = 0;
+    for (let i = 0; i < AUTH_TOKEN.length; i++) {
+        diff |= AUTH_TOKEN.charCodeAt(i) ^ provided.charCodeAt(i);
+    }
+    return diff === 0;
+}
+
 function buildServer(): McpServer {
     const server = new McpServer({ name: 'mattermost', version: '1.0.0' });
     registerChannelTools(server);
@@ -54,6 +74,18 @@ const http = createServer((req: IncomingMessage, res: ServerResponse) => {
         if (req.url === '/health') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ status: 'ok' }));
+            return;
+        }
+
+        if (!isAuthorized(req)) {
+            // eslint-disable-next-line no-console
+            console.warn('[mattermost-mcp-http] unauthorized request rejected');
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                jsonrpc: '2.0',
+                error: { code: -32001, message: 'Unauthorized' },
+                id: null,
+            }));
             return;
         }
 

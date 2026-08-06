@@ -90,7 +90,13 @@ export async function executeTask(task: DeferredTask): Promise<TaskResult> {
         case 'skill':
             return executeSkill(task);
         case 'api_call':
-            return executeApiCall(task);
+            // Тип оставлен в схеме БД ради старых записей, но исполнение
+            // удалено: произвольный fetch без списка разрешённых хостов и без
+            // подтверждения — готовый канал вывода данных наружу.
+            return {
+                success: false, text: '',
+                error: 'Тип api_call больше не поддерживается.',
+            };
         default:
             return { success: false, text: '', error: `Unknown task type: ${task.type}` };
     }
@@ -208,31 +214,3 @@ async function executeSkill(task: DeferredTask): Promise<TaskResult> {
     };
 }
 
-// ── API call execution ───────────────────────────────────────────────
-
-async function executeApiCall(task: DeferredTask): Promise<TaskResult> {
-    const url = task.payload.api_url as string | undefined;
-    if (!url) {
-        return { success: false, text: '', error: 'No api_url provided in payload.' };
-    }
-
-    const method = (task.payload.api_method as string) ?? 'GET';
-    const headers = (task.payload.api_headers as Record<string, string>) ?? {};
-    const body = task.payload.api_body;
-
-    logger.debug('executor', 'api_call_start', { taskId: task.id, url, method });
-
-    const response = await fetch(url, {
-        method,
-        headers,
-        body: body != null ? JSON.stringify(body) : undefined,
-    });
-
-    const responseText = await response.text();
-
-    return {
-        success: response.ok,
-        text: `HTTP ${response.status}: ${responseText}`,
-        error: response.ok ? undefined : `HTTP ${response.status}`,
-    };
-}

@@ -40,6 +40,43 @@ function registerBuiltin(name: string, handler: ToolHandler): void {
 }
 
 // ---------------------------------------------------------------------------
+// Чувствительные записи — требуют подтверждения независимо от класса
+// ---------------------------------------------------------------------------
+
+/**
+ * Файлы, которые попадают в системный промпт агента на каждом ходу либо
+ * управляют самим механизмом подтверждений. Запись в них — это правка того,
+ * как агент себя ведёт, а не обычная работа с файлом.
+ */
+const PROTECTED_WORKSPACE_FILES = new Set([
+    'soul.md', 'rules.md', 'user.md', 'agents.md', 'identity.md',
+    'config.json', 'approval-allowlist.json',
+]);
+
+export function isSensitiveWrite(
+    tool: string,
+    action: string | undefined,
+    args: Record<string, unknown>,
+): boolean {
+    if (tool === 'file' && action === 'write') {
+        const raw = typeof args.path === 'string' ? args.path : '';
+        const normalized = raw.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        const base = normalized.split('/').pop() ?? '';
+        // Сам файл личности либо что угодно внутри skills/ — навыки идут
+        // в промпт наравне с правилами.
+        return PROTECTED_WORKSPACE_FILES.has(base) || normalized.startsWith('skills/');
+    }
+
+    // Повторяющаяся задача переживает разговор и запускается сама — это
+    // способ закрепить однажды внушённое действие.
+    if (tool === 'deferred_task' && action === 'create') {
+        return typeof args.recurrence_cron === 'string' && args.recurrence_cron.trim().length > 0;
+    }
+
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -72,7 +109,18 @@ export async function executeToolCall(name: string, input: unknown): Promise<str
         // For action-based tools, classify by tool:action pair
         const action = (effectiveInput as Record<string, unknown>).action as string | undefined;
         const classifyKey = action ? `${name}:${action}` : name;
-        const approvalClass = classifyTool(classifyKey);
+        let approvalClass = classifyTool(classifyKey);
+
+        // Часть операций опасна не сама по себе, а тем, КУДА направлена.
+        // Запись в файлы личности меняет системный промпт агента, запись в
+        // навыки добавляет ему инструкций, а повторяющаяся задача закрепляет
+        // действие во времени. Всё это классифицируется как обычная правка,
+        // поэтому решение поднимается здесь, по аргументам вызова.
+        if (isSensitiveWrite(name, action, effectiveInput as Record<string, unknown>)) {
+            approvalClass = 'destructive';
+            logger.info(COMP, 'approval_escalated', { tool: classifyKey });
+        }
+
         const needsApproval = shouldRequestApproval(approvalClass);
         const onAllowlist = needsApproval ? isAllowedByAllowlist(classifyKey) : false;
 
