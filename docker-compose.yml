@@ -39,7 +39,11 @@ services:
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
-    env_file: .env.aurora
+    env_file:
+      # Необязателен: сервис — пример под профилем. Без файла
+      # compose не падает, а сервис просто не запускается.
+      - path: .env.aurora
+        required: false
     environment:
       # Домашний каталог для git: при user с чужим uid его нет,
       # и git не может записать свой конфиг. Кладём на том.
@@ -70,7 +74,11 @@ services:
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
-    env_file: .env.lyra
+    env_file:
+      # Необязателен: сервис — пример под профилем. Без файла
+      # compose не падает, а сервис просто не запускается.
+      - path: .env.lyra
+        required: false
     environment:
       # Домашний каталог для git: при user с чужим uid его нет,
       # и git не может записать свой конфиг. Кладём на том.
@@ -107,7 +115,11 @@ services:
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
     restart: unless-stopped
-    env_file: .env.nova    # нужны только MM_* — остальное игнорируется
+    env_file:
+      # Необязателен: сервис — пример под профилем. Без файла
+      # compose не падает, а сервис просто не запускается.
+      - path: .env.nova
+        required: false    # нужны только MM_* — остальное игнорируется
     environment:
       MM_MCP_PORT: "9100"
       MM_MCP_HOST: "127.0.0.1"
@@ -133,7 +145,11 @@ services:
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
     restart: unless-stopped
-    env_file: .env.nova    # JIRA_URL / JIRA_USERNAME / JIRA_API_TOKEN
+    env_file:
+      # Необязателен: сервис — пример под профилем. Без файла
+      # compose не падает, а сервис просто не запускается.
+      - path: .env.nova
+        required: false    # JIRA_URL / JIRA_USERNAME / JIRA_API_TOKEN
     environment:
       TRANSPORT: streamable-http
       PORT: "9110"
@@ -176,7 +192,11 @@ services:
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
     restart: on-failure:3
-    env_file: .env.nova
+    env_file:
+      # Необязателен: сервис — пример под профилем. Без файла
+      # compose не падает, а сервис просто не запускается.
+      - path: .env.nova
+        required: false
     environment:
       # Домашний каталог для git: при user с чужим uid его нет,
       # и git не может записать свой конфиг. Кладём на том.
