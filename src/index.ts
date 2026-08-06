@@ -10,7 +10,6 @@ import { sendMessage } from './telegram/sender.js';
 // Approval is now wired internally via setupApprovalHandler → setSendApprovalCallback
 import { startServer, stopServer } from './server/index.js';
 import { ensureRepo } from './workspace/git-safety.js';
-import { startHeartbeat, stopHeartbeat, setHeartbeatSendCallback } from './heartbeat/index.js';
 import { initStt } from './stt/index.js';
 import type { Bot } from 'grammy';
 import { seedWorkspaceFromTemplates } from './workspace/bootstrap.js';
@@ -290,13 +289,6 @@ async function main(): Promise<void> {
         logger.info('main', 'scheduler_started');
     }
 
-    // 10b. Start heartbeat — LLM-free watchdog that notifies about failed tasks.
-    setHeartbeatSendCallback(async (userId: string, text: string) => {
-        await sendMessage(bot, userId, text);
-    });
-    startHeartbeat();
-    logger.info('main', 'heartbeat_started');
-
     // 10c. Mattermost  realtime listener — только у инстансов с MM_* в env
     // Упоминание/ЛС будит агента тем же путём, что [ПЛАНИРОВЩИК]:
     // полный контекст сессии + доставка ответа владельцу в Telegram.
@@ -464,8 +456,6 @@ async function main(): Promise<void> {
         if (schedulerModule?.stopScheduler) {
             schedulerModule.stopScheduler();
         }
-
-        stopHeartbeat();
 
         if (mattermostModule?.stopMattermostListener) {
             mattermostModule.stopMattermostListener();
