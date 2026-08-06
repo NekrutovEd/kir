@@ -158,7 +158,13 @@ const MAX_TOTAL_CHARS = 60_000;
  * USER.md и MEMORY.md по ходу работы, записывая туда личные данные владельца.
  * В git живут только заготовки, а при первом запуске они разворачиваются сюда.
  *
- * Копируются лишь отсутствующие файлы — то, что агент уже изменил, не трогаем.
+ * **Разворачивается ровно один раз — в пустой каталог.** Если хоть один
+ * markdown-файл уже есть, не трогаем ничего. Причина в том, что «дополнить
+ * недостающие» не отличает файл, который ещё не создан, от файла, который
+ * владелец сознательно удалил: удалил HEARTBEAT.md как ненужную систему —
+ * при следующем запуске он бы вернулся. Отсутствующие bootstrap-файлы
+ * (SOUL/RULES/USER) при необходимости досоздаёт loadBootstrapFiles из
+ * встроенных шаблонов — они нужны для работы, остальные нет.
  */
 export function seedWorkspaceFromTemplates(
     workspaceDir: string,
@@ -170,13 +176,21 @@ export function seedWorkspaceFromTemplates(
 
     if (!existsSync(absWorkspace)) mkdirSync(absWorkspace, { recursive: true });
 
+    const alreadyPopulated = readdirSync(absWorkspace).some((n) => n.endsWith('.md'));
+    if (alreadyPopulated) {
+        logger.debug(COMP, 'seed_skipped', { reason: 'workspace не пуст' });
+        return;
+    }
+
     let seeded = 0;
     for (const name of readdirSync(absTemplates)) {
         if (!name.endsWith('.md')) continue;
-        const target = join(absWorkspace, name);
-        if (existsSync(target)) continue;
         try {
-            writeFileSync(target, readFileSync(join(absTemplates, name), 'utf-8'), 'utf-8');
+            writeFileSync(
+                join(absWorkspace, name),
+                readFileSync(join(absTemplates, name), 'utf-8'),
+                'utf-8',
+            );
             seeded++;
         } catch (err) {
             logger.warn(COMP, 'seed_failed', {
