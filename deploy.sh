@@ -42,7 +42,10 @@ $SCP /tmp/kir-deploy.tar.gz "$SERVER:/tmp/kir-deploy.tar.gz"
 
 # ── 3. Развёртывание на сервере ────────────────────────────────────────────
 echo "Разворачиваю..."
-$SSH REMOTE_DIR="$REMOTE_DIR" PROFILE_ARGS="$PROFILE_ARGS" 'bash -s' << 'EOF'
+# Кавычки обязательны: ssh склеивает аргументы в одну строку и отдаёт удалённому
+# шеллу. Без них PROFILE_ARGS="--profile anya --profile mars" распадается на
+# слова, и сервер пытается выполнить команду «--profile».
+$SSH "REMOTE_DIR='$REMOTE_DIR' PROFILE_ARGS='$PROFILE_ARGS' bash -s" << 'EOF'
 set -e
 cd "${REMOTE_DIR/#\~/$HOME}"
 
