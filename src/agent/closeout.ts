@@ -15,6 +15,7 @@ import { TOOLS } from '../llm/tools.js';
 import { saveDailyNote } from '../memory/index.js';
 import { createDeferredTask, listDeferredTasks } from '../scheduler/index.js';
 import type { Tool } from '../llm/client.js';
+import { appTimezone, localDate, localTime, parseDbTime, toDbTime, toUtcIso } from '../time.js';
 
 const COMP = 'closeout';
 
@@ -56,21 +57,23 @@ function saveCursor(userId: string, at: string): void {
 // Message loading
 // ---------------------------------------------------------------------------
 
-function loadMessagesSince(userId: string, sinceIso: string): { role: string; content: string; created_at: string }[] {
-    const sinceNormalized = sinceIso.replace('T', ' ').replace('Z', '').replace(/\.\d+$/, '');
+function loadMessagesSince(userId: string, since: string): { role: string; content: string; created_at: string }[] {
     return db.all<{ role: string; content: string; created_at: string }>(
         `SELECT role, content, created_at FROM messages
          WHERE user_id = ? AND created_at > ?
          ORDER BY created_at ASC`,
         userId,
-        sinceNormalized,
+        since,
     );
 }
 
 function formatConversation(messages: { role: string; content: string; created_at: string }[]): string {
     return messages
         .map((m) => {
-            const time = m.created_at.substring(11, 16); // HH:MM
+            // Местное время: в базе отметки в UTC, и без пересчёта резюме
+            // периода уезжало на три часа.
+            const at = parseDbTime(m.created_at);
+            const time = at ? localTime(at) : '??:??';
             const who = m.role === 'user' ? 'Пользователь' : 'Ассистент';
             const text = m.content.length > 600 ? m.content.substring(0, 600) + '…' : m.content;
             return `[${time}] ${who}: ${text}`;
@@ -80,12 +83,8 @@ function formatConversation(messages: { role: string; content: string; created_a
 
 /** Calendar date (YYYY-MM-DD) of a DB timestamp in the given timezone. */
 function noteDate(dbTime: string, tz: string): string {
-    const d = dbTime.includes('T')
-        ? new Date(dbTime.endsWith('Z') || dbTime.includes('+') ? dbTime : dbTime + 'Z')
-        : new Date(dbTime.replace(' ', 'T') + 'Z');
-    return new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    }).format(d);
+    const d = parseDbTime(dbTime);
+    return d ? localDate(d, tz) : localDate(new Date(), tz);
 }
 
 // ---------------------------------------------------------------------------
@@ -131,7 +130,7 @@ export async function scheduleCloseout(userId: string): Promise<void> {
         }
         await createDeferredTask({
             userId,
-            fireAt: new Date().toISOString(),
+            fireAt: toUtcIso(new Date()),
             type: 'prompt',
             payload: { prompt: '__closeout__' },
             context: 'closeout',
@@ -150,15 +149,17 @@ export async function scheduleCloseout(userId: string): Promise<void> {
  */
 export async function runCloseout(userId: string): Promise<string | null> {
     const now = new Date();
-    const tz = process.env.TZ || 'Europe/Moscow';
+    const tz = appTimezone();
 
     // Closed period = messages since the last closeout (fallback: last 48h).
-    const sinceIso = loadCursor(userId) ?? new Date(now.getTime() - 48 * 60 * 60 * 1000).toISOString();
+    const cursor = parseDbTime(loadCursor(userId));
+    const since = cursor ?? new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const sinceDb = toDbTime(since);
 
-    const messages = loadMessagesSince(userId, sinceIso);
+    const messages = loadMessagesSince(userId, sinceDb);
     if (messages.length === 0) {
-        logger.info(COMP, 'skip_no_messages', { userId, since: sinceIso });
-        saveCursor(userId, now.toISOString());
+        logger.info(COMP, 'skip_no_messages', { userId, since: toUtcIso(since) });
+        saveCursor(userId, toDbTime(now));
         return null;
     }
 
@@ -166,7 +167,7 @@ export async function runCloseout(userId: string): Promise<string | null> {
     const systemPrompt = buildCloseoutPrompt(conversation);
     const dateStr = noteDate(messages[messages.length - 1].created_at, tz);
 
-    logger.info(COMP, 'run_start', { userId, since: sinceIso, messageCount: messages.length, date: dateStr });
+    logger.info(COMP, 'run_start', { userId, since: toUtcIso(since), messageCount: messages.length, date: dateStr });
 
     const { processSystemEvent } = await import('./index.js');
 
@@ -181,11 +182,11 @@ export async function runCloseout(userId: string): Promise<string | null> {
         });
     } catch (err) {
         logger.error(COMP, 'execution_error', { userId, error: String(err) });
-        saveCursor(userId, now.toISOString());
+        saveCursor(userId, toDbTime(now));
         return null;
     }
 
-    saveCursor(userId, now.toISOString());
+    saveCursor(userId, toDbTime(now));
 
     const trimmed = summary.trim();
     const isNoop = trimmed.includes('CLOSEOUT_OK') && trimmed.length < 50;

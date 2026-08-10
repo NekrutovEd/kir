@@ -95,6 +95,66 @@ CREATE TABLE IF NOT EXISTS approval_history (
 CREATE INDEX IF NOT EXISTS idx_approval_history_user ON approval_history(user_id, decided_at DESC);
 `;
 
+// ---------------------------------------------------------------------------
+// Приведение отметок времени к одному формату
+//
+// Колонки со временем заполнялись двумя путями: DEFAULT (datetime('now')) даёт
+// «2026-08-10 06:53:14», а код на JS писал туда же ISO «2026-08-10T06:53:14.123Z».
+// В одной колонке это ломает и сортировку, и сравнение: пробел (0x20) меньше
+// буквы «T» (0x54), поэтому строка «2026-08-10 07:00:00» считалась МЕНЬШЕ, чем
+// «2026-08-10T06:00:00.000Z», хотя описывает момент на час позже. Из-за этого
+// живая сессия могла попасть под очистку по простою, а задача — сравниться не с
+// тем порогом.
+//
+// strftime разбирает оба вида (и смещения вроде +03:00), приводит к UTC и
+// возвращает NULL на мусоре — поэтому строки, которые не разобрались, остаются
+// нетронутыми, а не обнуляются.
+// ---------------------------------------------------------------------------
+
+const TIME_COLUMNS: Array<[table: string, column: string]> = [
+    ['deferred_tasks', 'fire_at'],
+    ['deferred_tasks', 'created_at'],
+    ['deferred_tasks', 'last_attempt_at'],
+    ['messages', 'created_at'],
+    ['users', 'created_at'],
+    ['approval_history', 'decided_at'],
+    ['integration_cache', 'cached_at'],
+    ['integration_cache', 'expires_at'],
+    ['user_secrets', 'created_at'],
+    ['user_secrets', 'expires_at'],
+];
+
+/**
+ * Rewrite legacy ISO timestamps to the canonical SQLite UTC form.
+ * Идемпотентно: условие `<>` отсекает уже нормальные строки, так что со
+ * второго запуска апдейты не трогают ни одной записи.
+ */
+export function normalizeTimeColumns(
+    db: Database.Database,
+    columns: Array<[table: string, column: string]> = TIME_COLUMNS,
+): number {
+    let changed = 0;
+
+    for (const [table, column] of columns) {
+        try {
+            const result = db.prepare(
+                `UPDATE ${table}
+                    SET ${column} = strftime('%Y-%m-%d %H:%M:%S', ${column})
+                  WHERE ${column} IS NOT NULL
+                    AND strftime('%Y-%m-%d %H:%M:%S', ${column}) IS NOT NULL
+                    AND ${column} <> strftime('%Y-%m-%d %H:%M:%S', ${column})`,
+            ).run();
+            changed += result.changes;
+        } catch {
+            // Таблицы может не быть на свежей базе — миграция не обязана знать
+            // порядок создания.
+        }
+    }
+
+    return changed;
+}
+
 export function runMigrations(db: Database.Database): void {
     db.exec(SCHEMA_SQL);
+    normalizeTimeColumns(db);
 }

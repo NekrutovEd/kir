@@ -2,6 +2,7 @@ import type { Tool } from './client.js';
 import { buildMemoryPromptSection } from '../memory/prompt-section.js';
 import { getMemoryConfig } from '../memory/index.js';
 import { SYSTEM_PROMPT_CACHE_BOUNDARY } from './cache.js';
+import { localDateTime, localHour, localWeekdayName } from '../time.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -55,17 +56,9 @@ function buildIdentity(): string {
     ].join('\n');
 }
 
-/** Part of day (утро/день/вечер/ночь) for a UTC datetime in the given timezone. */
+/** Part of day (утро/день/вечер/ночь) for an instant in the given timezone. */
 function partOfDay(currentDatetime: string, tz: string): string {
-    let hour: number;
-    try {
-        const hh = new Intl.DateTimeFormat('en-GB', {
-            timeZone: tz, hour: '2-digit', hour12: false,
-        }).format(new Date(currentDatetime));
-        hour = parseInt(hh, 10);
-    } catch {
-        hour = new Date(currentDatetime).getUTCHours();
-    }
+    const hour = localHour(new Date(currentDatetime), tz);
     if (hour >= 5 && hour < 12) return 'утро';
     if (hour >= 12 && hour < 18) return 'день';
     if (hour >= 18 && hour < 23) return 'вечер';
@@ -73,12 +66,18 @@ function partOfDay(currentDatetime: string, tz: string): string {
 }
 
 function buildContext(params: SystemPromptParams): string {
+    // Модели показываем местное время, а не UTC. Пока в контексте стоял UTC с
+    // припиской «конвертируй сам», она конвертировала — и иногда дважды: в
+    // проде так родилось напоминание на 09:30 вместо 12:30.
+    const now = new Date(params.currentDatetime);
+    const tz = params.userTimezone;
+
     const lines: string[] = [
         '# Текущий контекст',
         '',
-        `- Дата и время (UTC): ${params.currentDatetime}`,
-        `- Часовой пояс пользователя: ${params.userTimezone}`,
-        `- Сейчас ${partOfDay(params.currentDatetime, params.userTimezone)} (по местному времени)`,
+        `- Сейчас: ${localDateTime(now, tz)}, ${localWeekdayName(now, tz)} (часовой пояс ${tz})`,
+        '- Всё время в разговоре, в задачах и в напоминаниях — местное. Пересчитывать в UTC не нужно.',
+        `- Сейчас ${partOfDay(params.currentDatetime, tz)}`,
     ];
 
     if (params.userName) {
@@ -118,9 +117,11 @@ function buildTechnicalRules(params: SystemPromptParams): string {
     return [
         '# Технические правила',
         '',
-        '## fire_at в deferred tasks',
-        `- ВАЖНО: fire_at должен быть в UTC. Пользователь говорит время в ${tz}.`,
-        `- Конвертируй: если ${tz} = UTC+3 и пользователь говорит "в 10:00", fire_at = "07:00:00Z".`,
+        '## Время в отложенных задачах',
+        `- Всё время — местное (${tz}). Ничего не пересчитывай в UTC: пересчёт делает сервер.`,
+        '- fire_at пиши так, как произнёс человек: "в 10:00" → fire_at = "2026-08-11 10:00".',
+        '- Формат: "YYYY-MM-DD HH:MM". Суффикс Z или смещение ставить не нужно.',
+        `- recurrence_cron тоже читается по местному времени (${tz}): "0 10 * * 1-5" — это 10:00 по будням.`,
         '',
         '## payload.prompt в deferred tasks',
         '- Это ИНСТРУКЦИЯ ТЕБЕ В БУДУЩЕМ — пиши как задание, не как заметку.',

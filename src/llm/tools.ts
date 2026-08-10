@@ -4,12 +4,12 @@ export const TOOLS: Anthropic.Tool[] = [
     // ── Deferred tasks (3→1) ──────────────────────────────────────
     {
         name: 'deferred_task',
-        description: 'Manage scheduled tasks. create: set fire_at (UTC ISO) + payload.prompt. list: filter by status. cancel: provide task_id.',
+        description: 'Manage scheduled tasks. create: set fire_at (local time) + payload.prompt. list: filter by status. cancel: provide task_id.',
         input_schema: {
             type: 'object' as const,
             properties: {
                 action: { type: 'string', enum: ['create', 'list', 'cancel'] },
-                fire_at: { type: 'string', description: 'UTC ISO 8601 datetime. Convert from user timezone.' },
+                fire_at: { type: 'string', description: 'Local wall-clock time "YYYY-MM-DD HH:MM" (user timezone). Do NOT convert to UTC — the server does it.' },
                 payload: {
                     type: 'object' as const,
                     properties: {
@@ -19,7 +19,7 @@ export const TOOLS: Anthropic.Tool[] = [
                 },
                 context: { type: 'string', description: 'Brief label for logs.' },
                 deliver_to: { type: 'string', enum: ['user', 'silent', 'agent'] },
-                recurrence_cron: { type: 'string', description: 'Cron expression for recurring tasks.' },
+                recurrence_cron: { type: 'string', description: 'Cron expression for recurring tasks, interpreted in the user timezone (not UTC).' },
                 status: { type: 'string', enum: ['scheduled', 'completed', 'cancelled', 'failed'], description: 'Filter for list action.' },
                 task_id: { type: 'string', description: 'Task ID for cancel action.' },
             },
@@ -65,7 +65,7 @@ export const TOOLS: Anthropic.Tool[] = [
                 anchor_date: { type: 'string', description: 'MM-DD recurring yearly, YYYY-MM-DD one-time, DD monthly, 0-6 weekly (0=Sun,1=Mon).' },
                 date_type: { type: 'string', enum: ['recurring', 'one_time', 'monthly', 'weekly'] },
                 range_end: { type: 'string', description: 'End date for multi-day events (same format as anchor_date).' },
-                target_date: { type: 'string', description: 'YYYY-MM-DD for today action (default: today Moscow).' },
+                target_date: { type: 'string', description: 'YYYY-MM-DD for today action (default: today in the user timezone).' },
                 window_days: { type: 'number', description: 'Look-ahead days for today action (default: 0).' },
             },
             required: ['action'],

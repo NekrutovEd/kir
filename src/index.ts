@@ -13,6 +13,7 @@ import { ensureRepo } from './workspace/git-safety.js';
 import { initStt } from './stt/index.js';
 import type { Bot } from 'grammy';
 import { seedWorkspaceFromTemplates } from './workspace/bootstrap.js';
+import { describeCron, formatDbTimeHuman } from './time.js';
 
 // ---------------------------------------------------------------------------
 // Placeholder imports — these modules may not exist yet.
@@ -183,8 +184,11 @@ async function main(): Promise<void> {
                  WHERE status = 'scheduled' ORDER BY fire_at LIMIT 20`,
             );
             if (rows.length === 0) return 'Запланированных задач нет.';
+            // Человеку — местное время и словесное расписание: строка вида
+            // «2026-08-11T01:00:00.000Z (по расписанию 0 4 * * *)» не читается.
             return rows
-                .map((r) => `• ${r.fire_at}${r.recurrence_cron ? ` (по расписанию ${r.recurrence_cron})` : ''}`
+                .map((r) => `• ${formatDbTimeHuman(r.fire_at)}`
+                    + `${r.recurrence_cron ? `, повтор: ${describeCron(r.recurrence_cron)}` : ''}`
                     + `${r.context ? ` — ${r.context}` : ''}`)
                 .join('\n');
         });

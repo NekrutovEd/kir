@@ -9,6 +9,7 @@ import { DEFAULT_MEMORY_CONFIG } from './types.js';
 import { applyTemporalDecay } from './temporal-decay.js';
 import { hybridSearch } from './hybrid-search.js';
 import { formatWithCitations } from './citations.js';
+import { localDate, localDateTime, localTime } from '../time.js';
 
 // Re-export types and defaults for consumers
 export type { MemorySearchConfig, ScoredChunk } from './types.js';
@@ -49,13 +50,14 @@ function memoryFilePath(): string {
     return join(memoryDir(), 'MEMORY.md');
 }
 
+// Дни и часы в памяти — местные. По UTC заметка, написанная в 01:30 ночи по
+// Москве, попадала во вчерашний файл и получала заголовок «22:30».
 function todayDateStr(): string {
-    return new Date().toISOString().slice(0, 10);
+    return localDate();
 }
 
 function nowTimestamp(): string {
-    const d = new Date();
-    return `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)}`;
+    return localDateTime();
 }
 
 function sha256(content: string): string {
@@ -680,7 +682,7 @@ export function saveDailyNote(content: string, date?: string): void {
     const dateStr = date || todayDateStr();
     const filePath = join(memoryDir(), `${dateStr}.md`);
 
-    const timestamp = new Date().toISOString().slice(11, 16); // HH:MM
+    const timestamp = localTime(); // HH:MM по местному времени
     const entry = existsSync(filePath)
         ? `\n### ${timestamp}\n\n${content}\n`
         : `# Daily Note — ${dateStr}\n\n### ${timestamp}\n\n${content}\n`;

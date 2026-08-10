@@ -28,6 +28,7 @@ import {
 import { touchCacheWarmer } from '../llm/cache-warmer.js';
 import { runCliTurn } from '../llm/transport/cli.js';
 import { KIR_MCP_TOOL_NAMES, type KirMcpToolName } from '../llm/transport/mcp-tools.js';
+import { appTimezone, localDate, nowUtcIso, parseDbTime } from '../time.js';
 import { scheduleCloseout } from './closeout.js';
 import { logger } from '../logger.js';
 
@@ -54,21 +55,6 @@ function toMcpToolNames(tools: Tool[] | undefined): readonly KirMcpToolName[] | 
 // CLI session rotation (Phase 3)
 // ---------------------------------------------------------------------------
 
-/** Parse a DB timestamp (SQLite `datetime('now')` or ISO), interpreting it as UTC. */
-function parseDbTime(s: string): Date {
-    if (s.includes('T')) {
-        return new Date(s.endsWith('Z') || s.includes('+') ? s : s + 'Z');
-    }
-    return new Date(s.replace(' ', 'T') + 'Z');
-}
-
-/** Calendar date (YYYY-MM-DD) in the given timezone. */
-function dayInTz(d: Date, tz: string): string {
-    return new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    }).format(d);
-}
-
 /**
  * Rotate the CLI session if it went idle past SESSION_IDLE_HOURS or the calendar
  * day changed (in the configured timezone). Rotation clears cli_session_id (so
@@ -83,12 +69,13 @@ async function maybeRotateSession(userId: string, sessionKey: string): Promise<v
     if (!lastTouched) return;
 
     const idleHours = parseInt(process.env.SESSION_IDLE_HOURS || '6', 10);
-    const tz = process.env.TZ || 'Europe/Moscow';
+    const tz = appTimezone();
     const now = new Date();
     const last = parseDbTime(lastTouched);
+    if (!last) return;
 
     const idle = now.getTime() - last.getTime() > idleHours * 3600_000;
-    const dayChanged = dayInTz(last, tz) !== dayInTz(now, tz);
+    const dayChanged = localDate(last, tz) !== localDate(now, tz);
     if (!idle && !dayChanged) return;
 
     logger.info(COMP, 'session_rotated', {
@@ -328,8 +315,9 @@ async function gatherContext(
         const memDb = getMemoryDb();
         if (memDb) {
             initKnowledgeGraph(memDb);
-            const nowMoscow = new Date(Date.now() + 3 * 3600_000);
-            const todayStr = nowMoscow.toISOString().slice(0, 10);
+            // Дата берётся из пояса инстанса, а не сдвигом на «плюс три»:
+            // смещение — свойство пояса, а не константа в коде.
+            const todayStr = localDate();
             const facts = getDateRelevantFacts(memDb, todayStr, 0);
             if (facts.length > 0) {
                 dateFacts = facts.map(f => {
@@ -346,8 +334,11 @@ async function gatherContext(
     } catch { /* KG not initialized yet — skip silently */ }
 
     const promptParams: SystemPromptParams = {
-        currentDatetime: new Date().toISOString(),
-        userTimezone: userInfo.timezone,
+        currentDatetime: nowUtcIso(),
+        // Пояс инстанса, а не колонка users.timezone: планировщик, кроны и
+        // заметки живут по TZ процесса, и промпт обязан говорить о том же
+        // поясе — иначе модель считает время в одном, а система в другом.
+        userTimezone: appTimezone(),
         userName,
         tools: TOOLS as Tool[],
         activeDeferredTasksCount: activeTasks,

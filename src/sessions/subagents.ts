@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { db } from '../db/index.js';
 import { logger } from '../logger.js';
 import { createChildSession, buildSessionKey } from './index.js';
+import { dbNow } from '../time.js';
 
 const COMP = 'subagents';
 const MAX_SPAWN_DEPTH = 3;
@@ -125,7 +126,7 @@ export async function spawnSubagent(params: {
     const label = params.label ?? `sub-${runId.slice(0, 8)}`;
     const timeoutSeconds = params.timeoutSeconds ?? DEFAULT_TIMEOUT_S;
     const childSessionKey = buildSessionKey(params.userId, label);
-    const now = new Date().toISOString();
+    const now = dbNow();
     const depth = parentDepth + 1;
 
     // Create child session
@@ -157,7 +158,7 @@ export async function spawnSubagent(params: {
         ]);
 
         // Mark complete
-        const endedAt = new Date().toISOString();
+        const endedAt = dbNow();
         db.run(
             `UPDATE subagent_runs SET status = 'done', ended_at = ?, result = ? WHERE run_id = ?`,
             endedAt, result, runId,
@@ -173,7 +174,7 @@ export async function spawnSubagent(params: {
     } catch (err) {
         const isTimeout = err instanceof Error && err.message === 'timeout';
         const status = isTimeout ? 'timeout' : 'error';
-        const endedAt = new Date().toISOString();
+        const endedAt = dbNow();
         const errorMsg = err instanceof Error ? err.message : String(err);
 
         db.run(

@@ -12,6 +12,10 @@ import { classifyTool, shouldRequestApproval } from './approval-classifier.js';
 import { isAllowedByAllowlist } from './approval-allowlist.js';
 import { requestApproval } from './approval-engine.js';
 import { runHooks } from './hooks.js';
+import {
+    describeCron, formatDbTimeHuman, formatHuman, isValidCron,
+    localDate, parseUserDateTime, toDbTime,
+} from '../time.js';
 
 const COMP = 'skill-executor';
 
@@ -181,11 +185,29 @@ registerBuiltin('deferred_task', (params) => {
     switch (action) {
         case 'create': {
             const id = randomUUID();
-            const fireAt = params.fire_at as string;
+
+            // Время от модели читается как МЕСТНОЕ. Раньше здесь ждали UTC и
+            // просили модель пересчитать самой — она ошибалась на три часа, и
+            // ошибка всплывала только в момент срабатывания задачи.
+            const rawFireAt = (params.fire_at as string) || '';
+            const fireAtInstant = parseUserDateTime(rawFireAt);
+            if (!fireAtInstant) {
+                return JSON.stringify({
+                    status: 'error',
+                    message: `Не понял время "${rawFireAt}". Формат: "YYYY-MM-DD HH:MM" по местному времени.`,
+                });
+            }
+            const fireAt = toDbTime(fireAtInstant);
             let type = 'prompt';
             const deliverTo = (params.deliver_to as string) || 'user';
             const context = (params.context as string) || '';
             const recurrenceCron = (params.recurrence_cron as string) || null;
+            if (recurrenceCron && !isValidCron(recurrenceCron)) {
+                return JSON.stringify({
+                    status: 'error',
+                    message: `Не понял расписание "${recurrenceCron}". Нужно cron-выражение из пяти полей, по местному времени.`,
+                });
+            }
 
             let payload: string;
             const rawPayload = params.payload;
@@ -213,8 +235,21 @@ registerBuiltin('deferred_task', (params) => {
                 id, userId, fireAt, type, payload, context, deliverTo, recurrenceCron,
             );
 
-            logger.info(COMP, 'task_created', { id, fire_at: fireAt, type, user_id: userId });
-            return JSON.stringify({ status: 'ok', task_id: id, fire_at: fireAt, type });
+            logger.info(COMP, 'task_created', {
+                id, type, user_id: userId,
+                fire_at: fireAt,
+                fire_at_local: formatHuman(fireAtInstant),
+            });
+
+            // Возвращаем местное время: модель подтверждает его пользователю
+            // дословно, и подтверждение должно совпадать с тем, что произойдёт.
+            return JSON.stringify({
+                status: 'ok',
+                task_id: id,
+                fire_at_local: formatHuman(fireAtInstant),
+                repeats: recurrenceCron ? describeCron(recurrenceCron) : null,
+                type,
+            });
         }
 
         case 'list': {
@@ -229,7 +264,15 @@ registerBuiltin('deferred_task', (params) => {
                  ORDER BY fire_at ASC`,
                 userId, status,
             );
-            return JSON.stringify({ status: 'ok', tasks, count: tasks.length });
+
+            // Наружу — только местное время: если модель увидит UTC, она
+            // перескажет его пользователю как есть.
+            const readable = tasks.map((t) => ({
+                ...t,
+                fire_at: formatDbTimeHuman(t.fire_at),
+                repeats: t.recurrence_cron ? describeCron(t.recurrence_cron) : null,
+            }));
+            return JSON.stringify({ status: 'ok', tasks: readable, count: readable.length });
         }
 
         case 'cancel': {
@@ -334,10 +377,7 @@ registerBuiltin('kg', async (params) => {
             return JSON.stringify({ status: 'ok', results: mod.timeline(memDb, name) });
         }
         case 'today': {
-            // Default: today in Moscow timezone
-            const nowMoscow = new Date(Date.now() + 3 * 3600_000);
-            const defaultDate = nowMoscow.toISOString().slice(0, 10);
-            const targetDate = (params.target_date as string) || defaultDate;
+            const targetDate = (params.target_date as string) || localDate();
             const windowDays = typeof params.window_days === 'number' ? params.window_days : 0;
             const facts = mod.getDateRelevantFacts(memDb, targetDate, windowDays);
             return JSON.stringify({ status: 'ok', date: targetDate, window_days: windowDays, count: facts.length, facts });

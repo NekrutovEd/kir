@@ -3,8 +3,7 @@ import { logger } from '../logger.js';
 import { executeTask } from './executor.js';
 import { deliverResult } from './delivery.js';
 import { randomUUID } from 'crypto';
-import cronParser from 'cron-parser';
-const { parseExpression } = cronParser;
+import { appTimezone, dbNow, formatHuman, nextCronFire, parseDbTime, toDbTime, toUtcIso } from '../time.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -30,7 +29,13 @@ export interface DeferredTask {
 
 export interface CreateTaskParams {
     userId: string;
-    fireAt: string;      // ISO datetime
+    /**
+     * Момент запуска. Нормализуется к каноническому UTC ISO при записи, так что
+     * вызывающий может передать любой разобранный формат — но передавать сюда
+     * строку от модели нельзя: её сначала пропускает через parseUserDateTime
+     * инструмент deferred_task, где голое время означает МЕСТНОЕ.
+     */
+    fireAt: string;
     type: 'prompt' | 'skill' | 'api_call';
     payload: {
         prompt?: string;
@@ -73,24 +78,21 @@ function rowToTask(row: Record<string, unknown>): DeferredTask {
 
 function computeNextFireAt(task: DeferredTask): string | null {
     if (task.recurrence_cron) {
-        try {
-            const interval = parseExpression(task.recurrence_cron, {
-                currentDate: new Date(),
-            });
-            return interval.next().toISOString();
-        } catch (err) {
+        // Пояс задаётся явно. Раньше cron-parser брал TZ процесса, из-за чего
+        // «0 4 * * *» значило 04:00 UTC в комментарии и 04:00 МСК на сервере.
+        const next = nextCronFire(task.recurrence_cron, appTimezone());
+        if (!next) {
             logger.error('scheduler', 'cron_parse_error', {
                 taskId: task.id,
                 cron: task.recurrence_cron,
-                error: String(err),
             });
             return null;
         }
+        return next;
     }
 
     if (task.recurrence_interval) {
-        const next = new Date(Date.now() + task.recurrence_interval * 1000);
-        return next.toISOString();
+        return toUtcIso(new Date(Date.now() + task.recurrence_interval * 1000));
     }
 
     return null;
@@ -129,6 +131,9 @@ async function createNextOccurrence(task: DeferredTask): Promise<void> {
     logger.info('scheduler', 'recurrence_created', {
         parentTaskId: task.id,
         nextFireAt,
+        nextFireAtLocal: formatHuman(new Date(nextFireAt)),
+        cron: task.recurrence_cron,
+        tz: appTimezone(),
     });
 }
 
@@ -141,15 +146,17 @@ async function pollAndExecute(): Promise<void> {
     try {
         const db = getDb();
 
-        // Compare using strftime to normalize ISO formats (with T and Z) vs SQLite datetime format
-        const nowISO = new Date().toISOString();
+        // Оба операнда — канонический формат базы (UTC «YYYY-MM-DD HH:MM:SS»),
+        // поэтому сравнение строк и есть сравнение моментов. Старые записи
+        // приведены к нему миграцией normalizeTimeColumns.
+        const now = dbNow();
         const rows = db.all<Record<string, unknown>>(
             `SELECT * FROM deferred_tasks
              WHERE status = 'scheduled'
-               AND replace(replace(fire_at, 'T', ' '), 'Z', '') <= replace(replace(?, 'T', ' '), 'Z', '')
+               AND fire_at <= ?
                AND attempt_count < ?
-             ORDER BY created_at ASC LIMIT ?`,
-            nowISO,
+             ORDER BY fire_at ASC LIMIT ?`,
+            now,
             MAX_ATTEMPTS,
             BATCH_LIMIT,
         );
@@ -160,8 +167,9 @@ async function pollAndExecute(): Promise<void> {
             // Mark as running
             db.run(
                 `UPDATE deferred_tasks
-                 SET status = 'running', attempt_count = attempt_count + 1, last_attempt_at = datetime('now')
+                 SET status = 'running', attempt_count = attempt_count + 1, last_attempt_at = ?
                  WHERE id = ?`,
+                dbNow(),
                 task.id,
             );
             task.status = 'running';
@@ -292,7 +300,15 @@ export async function createDeferredTask(params: CreateTaskParams): Promise<Defe
     }
 
     const id = randomUUID();
-    const now = new Date().toISOString();
+    const now = dbNow();
+
+    // Момент запуска приводим к формату базы здесь, в единственной точке
+    // записи: дальше по коду fire_at сравнивается напрямую со строкой времени.
+    const fireAtInstant = parseDbTime(params.fireAt);
+    if (!fireAtInstant) {
+        throw new Error(`Invalid fire_at: ${params.fireAt}`);
+    }
+    const fireAt = toDbTime(fireAtInstant);
 
     db.run(
         `INSERT INTO deferred_tasks
@@ -303,7 +319,7 @@ export async function createDeferredTask(params: CreateTaskParams): Promise<Defe
         id,
         params.userId,
         now,
-        params.fireAt,
+        fireAt,
         params.type,
         JSON.stringify(params.payload),
         params.context ?? null,
@@ -315,13 +331,18 @@ export async function createDeferredTask(params: CreateTaskParams): Promise<Defe
         params.recurrenceInterval ?? null,
     );
 
-    logger.info('scheduler', 'task_created', { taskId: id, type: params.type, fireAt: params.fireAt });
+    logger.info('scheduler', 'task_created', {
+        taskId: id,
+        type: params.type,
+        fireAt: toUtcIso(fireAtInstant),
+        fireAtLocal: formatHuman(fireAtInstant),
+    });
 
     return {
         id,
         user_id: params.userId,
         created_at: now,
-        fire_at: params.fireAt,
+        fire_at: fireAt,
         type: params.type,
         payload: params.payload as Record<string, unknown>,
         context: params.context ?? null,

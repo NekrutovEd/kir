@@ -10,6 +10,7 @@
 import { getDb } from '../db/index.js';
 import { logger } from '../logger.js';
 import type { SttConfig } from '../config.js';
+import { localDate, localTime } from '../time.js';
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const GROQ_MODEL = 'whisper-large-v3-turbo';
@@ -49,6 +50,21 @@ interface UsageRow {
 }
 
 /**
+ * Время ближайшего сброса лимитов — по местным часам.
+ * Само окно суток остаётся в UTC (см. ниже), но человеку в сообщении о UTC
+ * знать незачем: «сбросится в полночь UTC» — это не ответ на вопрос «когда».
+ */
+function nextResetLocal(): string {
+    const now = new Date();
+    const reset = new Date(Date.UTC(
+        now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0,
+    ));
+    return localDate(reset) === localDate(now)
+        ? localTime(reset)
+        : `${localTime(reset)} завтра`;
+}
+
+/**
  * Atomically check today's usage against the configured caps and, if allowed,
  * reserve this request. Day boundary is UTC — Groq's own daily windows don't
  * align with any fixed timezone anyway, and the caps have a large safety margin.
@@ -65,13 +81,13 @@ function tryReserveUsage(durationSec: number): { ok: true } | { ok: false; messa
     if (requests + 1 > cfg.dailyRequestLimit) {
         return {
             ok: false,
-            message: `дневной лимит распознаваний исчерпан (${cfg.dailyRequestLimit} шт.), сбросится в полночь UTC`,
+            message: `дневной лимит распознаваний исчерпан (${cfg.dailyRequestLimit} шт.), сбросится в ${nextResetLocal()}`,
         };
     }
     if (seconds + durationSec > cfg.dailySecondsLimit) {
         return {
             ok: false,
-            message: `дневной лимит аудио исчерпан (${Math.floor(cfg.dailySecondsLimit / 60)} мин), сбросится в полночь UTC`,
+            message: `дневной лимит аудио исчерпан (${Math.floor(cfg.dailySecondsLimit / 60)} мин), сбросится в ${nextResetLocal()}`,
         };
     }
 

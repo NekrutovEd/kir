@@ -1,5 +1,6 @@
 import { mkdirSync, appendFileSync } from 'fs';
 import { join } from 'path';
+import { localDate } from './time.js';
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
 
@@ -28,7 +29,9 @@ export function log(level: LogLevel, component: string, event: string, data?: Re
     console.log(line);
 
     try {
-        const date = new Date().toISOString().slice(0, 10);
+        // Имя файла — по местной дате: «логи за 10 августа» должны совпадать
+        // с человеческим 10 августа, иначе ночные события ищутся во вчерашнем.
+        const date = localDate();
         appendFileSync(join(logsDir, `kir-${date}.jsonl`), line + '\n');
     } catch {
         // ignore file write errors

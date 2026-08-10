@@ -11,6 +11,7 @@
 import { getMemoryDb } from './index.js';
 import { initKnowledgeGraph, addTriple } from './knowledge-graph.js';
 import { logger } from '../logger.js';
+import { localDate } from '../time.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -290,7 +291,7 @@ export function autoExtractAndSave(messages: Message[]): void {
 
     initKnowledgeGraph(memDb);
 
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localDate();
     for (const memory of extracted) {
         try {
             addTriple(memDb, 'user', memory.type, memory.content.slice(0, 500), {

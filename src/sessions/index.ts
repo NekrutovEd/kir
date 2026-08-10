@@ -6,6 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import { db } from '../db/index.js';
 import { logger } from '../logger.js';
+import { dbNow, toDbTime } from '../time.js';
+import { normalizeTimeColumns } from '../db/schema.js';
 
 const COMP = 'sessions';
 
@@ -76,6 +78,19 @@ function ensureSchema(): void {
         db.run(`ALTER TABLE sessions ADD COLUMN cli_session_id TEXT`);
         logger.info(COMP, 'sessions_cli_session_id_added');
     }
+
+    // Таблицы сессий создаются здесь, а не в общей схеме, поэтому и приводить
+    // их отметки времени к единому формату надо здесь же — иначе на старых
+    // базах в колонках остаётся смесь ISO и формата SQLite.
+    const normalized = normalizeTimeColumns(db.raw, [
+        ['sessions', 'created_at'],
+        ['sessions', 'last_touched_at'],
+        ['session_summaries', 'created_at'],
+        ['session_summaries', 'updated_at'],
+    ]);
+    if (normalized > 0) {
+        logger.info(COMP, 'timestamps_normalized', { rows: normalized });
+    }
 }
 
 let schemaReady = false;
@@ -144,7 +159,9 @@ export function getOrCreateSession(userId: string, label: string = 'main'): Sess
 
     // Create new session
     const sessionId = randomUUID();
-    const now = new Date().toISOString();
+    // Тот же формат, что и у DEFAULT (datetime('now')) в схеме: колонка должна
+    // остаться однородной, иначе сравнение и сортировка по ней врут.
+    const now = dbNow();
 
     db.run(
         `INSERT INTO sessions (session_key, session_id, user_id, label, created_at, last_touched_at)
@@ -215,7 +232,8 @@ export function getActiveSessionKey(userId: string): string {
 export function touchSession(sessionKey: string): void {
     ensureReady();
     db.run(
-        `UPDATE sessions SET last_touched_at = datetime('now') WHERE session_key = ?`,
+        `UPDATE sessions SET last_touched_at = ? WHERE session_key = ?`,
+        dbNow(),
         sessionKey,
     );
 }
@@ -288,7 +306,7 @@ export function deleteSession(sessionKey: string): boolean {
  */
 export function pruneIdleSessions(maxIdleMs: number = 24 * 60 * 60 * 1000): number {
     ensureReady();
-    const cutoff = new Date(Date.now() - maxIdleMs).toISOString();
+    const cutoff = toDbTime(new Date(Date.now() - maxIdleMs));
 
     // Get sessions to prune (not "main")
     const toPrune = db.all<{ session_key: string }>(
@@ -334,7 +352,7 @@ export function createChildSession(
     ensureReady();
     const sessionKey = buildSessionKey(userId, label);
     const sessionId = randomUUID();
-    const now = new Date().toISOString();
+    const now = dbNow();
 
     db.run(
         `INSERT OR REPLACE INTO sessions (session_key, session_id, user_id, label, parent_session_key, model, created_at, last_touched_at)

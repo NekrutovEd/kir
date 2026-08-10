@@ -54,17 +54,17 @@ function makeTool(
 
 function deferredTaskTool(userId: string) {
     return makeTool(userId, 'deferred_task',
-        'Manage scheduled tasks. create: set fire_at (UTC ISO) + payload.prompt. list: filter by status. cancel: provide task_id.',
+        'Manage scheduled tasks. create: set fire_at (local time) + payload.prompt. list: filter by status. cancel: provide task_id.',
         {
             action: z.enum(['create', 'list', 'cancel']),
-            fire_at: z.string().describe('UTC ISO 8601 datetime. Convert from user timezone.').optional(),
+            fire_at: z.string().describe('Local wall-clock time "YYYY-MM-DD HH:MM" (user timezone). Do NOT convert to UTC — the server does it.').optional(),
             payload: z.object({
                 prompt: z.string().describe('Instruction to yourself in the future. Write as a task, not a note.').optional(),
                 tools: z.array(z.string()).describe('Tool names needed at execution time (optional).').optional(),
             }).optional(),
             context: z.string().describe('Brief label for logs.').optional(),
             deliver_to: z.enum(['user', 'silent', 'agent']).optional(),
-            recurrence_cron: z.string().describe('Cron expression for recurring tasks.').optional(),
+            recurrence_cron: z.string().describe('Cron expression for recurring tasks, interpreted in the user timezone (not UTC).').optional(),
             status: z.enum(['scheduled', 'completed', 'cancelled', 'failed']).describe('Filter for list action.').optional(),
             task_id: z.string().describe('Task ID for cancel action.').optional(),
         });
@@ -100,7 +100,7 @@ function kgTool(userId: string) {
             anchor_date: z.string().describe('MM-DD recurring yearly, YYYY-MM-DD one-time, DD monthly, 0-6 weekly (0=Sun,1=Mon).').optional(),
             date_type: z.enum(['recurring', 'one_time', 'monthly', 'weekly']).optional(),
             range_end: z.string().describe('End date for multi-day events (same format as anchor_date).').optional(),
-            target_date: z.string().describe('YYYY-MM-DD for today action (default: today Moscow).').optional(),
+            target_date: z.string().describe('YYYY-MM-DD for today action (default: today in the user timezone).').optional(),
             window_days: z.number().describe('Look-ahead days for today action (default: 0).').optional(),
         });
 }
