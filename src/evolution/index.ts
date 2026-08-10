@@ -14,19 +14,17 @@ import { createDeferredTask, listDeferredTasks } from '../scheduler/index.js';
 import { TOOLS } from '../llm/tools.js';
 import { saveMemory, getDailyNote } from '../memory/index.js';
 import { snapshot, restoreFileFromHead } from '../workspace/git-safety.js';
-import cronParser from 'cron-parser';
+import {
+    appTimezone, describeCron, localDate, localTime,
+    nextCronFire, parseDbTime, toDbTime, toUtcIso,
+} from '../time.js';
 import type { EvolutionState } from './types.js';
 
-const { parseExpression } = cronParser;
-
-/** Next fire time (ISO) for a cron expression, in the process timezone. */
-function nextCronFire(cron: string): string {
-    try {
-        return parseExpression(cron, { currentDate: new Date() }).next().toISOString();
-    } catch {
-        // Fallback: 24h from now.
-        return new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    }
+/** Next fire time (canonical UTC ISO) for a cron expression in the app timezone. */
+function nextFire(cron: string): string {
+    // Фолбэк на сутки вперёд: без расписания задача просто не появится, а
+    // молча пропавшая эволюция обнаруживается через недели.
+    return nextCronFire(cron) ?? toUtcIso(new Date(Date.now() + 24 * 60 * 60 * 1000));
 }
 
 // Evolution gets only file + kg tools (no sessions, deferred_task, etc.).
@@ -36,10 +34,10 @@ const EVOLUTION_TOOLS = TOOLS.filter(
 
 const COMP = 'evolution';
 
-// Cron: every day at 04:00 UTC (07:00 Moscow)
-const EVOLUTION_CRON = '0 4 * * *';
-// Weekly digest: Sunday 12:00 in the local (Moscow) timezone.
-const WEEKLY_DIGEST_CRON = '0 12 * * 0';
+// Оба расписания читаются по местному времени инстанса (TZ), как и любой
+// другой крон в системе: 04:00 — это 04:00 у пользователя.
+const EVOLUTION_CRON = '0 4 * * *';       // ежедневно в 04:00 местного времени
+const WEEKLY_DIGEST_CRON = '0 12 * * 0';  // воскресенье, 12:00 местного времени
 
 // Protected SOUL core — content between these markers must survive evolution.
 const CORE_START = '<!-- CORE:START -->';
@@ -70,14 +68,9 @@ function readSoul(workspaceDir: string): string {
 }
 
 /** Calendar date (YYYY-MM-DD) of a DB timestamp in the configured timezone. */
-function mskDate(dbTime: string): string {
-    const d = dbTime.includes('T')
-        ? new Date(dbTime.endsWith('Z') || dbTime.includes('+') ? dbTime : dbTime + 'Z')
-        : new Date(dbTime.replace(' ', 'T') + 'Z');
-    const tz = process.env.TZ || 'Europe/Moscow';
-    return new Intl.DateTimeFormat('en-CA', {
-        timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    }).format(d);
+function dayOf(dbTime: string): string {
+    const d = parseDbTime(dbTime);
+    return d ? localDate(d) : localDate();
 }
 
 // ---------------------------------------------------------------------------
@@ -115,15 +108,13 @@ function saveState(userId: string, state: EvolutionState): void {
 // Load day's conversation (final messages only)
 // ---------------------------------------------------------------------------
 
-function loadDayMessages(userId: string, sinceIso: string): { role: string; content: string; created_at: string }[] {
-    // Normalize ISO format (with T) to SQLite format (with space) for correct comparison
-    const sinceNormalized = sinceIso.replace('T', ' ').replace('Z', '').replace(/\.\d+$/, '');
+function loadDayMessages(userId: string, since: string): { role: string; content: string; created_at: string }[] {
     return db.all<{ role: string; content: string; created_at: string }>(
         `SELECT role, content, created_at FROM messages
          WHERE user_id = ? AND created_at > ?
          ORDER BY created_at ASC`,
         userId,
-        sinceNormalized,
+        since,
     );
 }
 
@@ -132,7 +123,11 @@ function formatConversation(messages: { role: string; content: string; created_a
 
     return messages
         .map((m) => {
-            const time = m.created_at.substring(11, 16); // HH:MM
+            // Время в разборе — местное. В базе оно лежит в UTC, и раньше сюда
+            // подставлялись голые символы 11..16, то есть разбор дня показывал
+            // модели время на три часа назад.
+            const at = parseDbTime(m.created_at);
+            const time = at ? localTime(at) : '??:??';
             const who = m.role === 'user' ? 'Пользователь' : 'Ассистент';
             // Truncate very long messages to save tokens
             const text = m.content.length > 2000
@@ -227,28 +222,63 @@ ${conversation}
 // Public API
 // ---------------------------------------------------------------------------
 
+/** Системные задачи, которые заводит сам агент, по одной на владельца. */
+const SYSTEM_CONTEXTS = ['evolution', 'weekly_digest'];
+
+/**
+ * Cancel system tasks that belong to somebody other than the current owner.
+ *
+ * Инстанс обслуживает ровно одного человека, и id владельца берётся из env.
+ * Если инстанс однажды стартовал с другим (или пустым) TELEGRAM_ALLOWED_USER_ID,
+ * initEvolution заводила вечную задачу на чужой id — и она продолжала будить
+ * агента каждую ночь, а подтверждения уходили в несуществующий чат. Так у
+ * инстанса «Марс» жила эволюция для пользователя «0».
+ */
+function cancelForeignSystemTasks(ownerId: string): void {
+    const placeholders = SYSTEM_CONTEXTS.map(() => '?').join(', ');
+    const result = db.run(
+        `UPDATE deferred_tasks
+            SET status = 'cancelled'
+          WHERE status = 'scheduled'
+            AND context IN (${placeholders})
+            AND user_id <> ?`,
+        ...SYSTEM_CONTEXTS,
+        ownerId,
+    );
+
+    if (result.changes > 0) {
+        logger.warn(COMP, 'foreign_system_tasks_cancelled', { ownerId, count: result.changes });
+    }
+}
+
 /**
  * Initialize the evolution system for a user.
  * Creates a recurring daily deferred task if one doesn't already exist.
  */
 export async function initEvolution(userId: string): Promise<void> {
+    // Пустой или нулевой id — это не пользователь, а недонастроенный env.
+    // Заводить на него вечные задачи нельзя: они переживут исправление env.
+    if (!/^\d+$/.test(userId ?? '') || Number(userId) <= 0) {
+        logger.error(COMP, 'invalid_owner_id', { userId });
+        return;
+    }
+
+    cancelForeignSystemTasks(userId);
+
     const existing = await listDeferredTasks(userId, 'scheduled');
 
     // ── Daily evolution ──
     if (existing.some((t) => t.context === 'evolution')) {
         logger.info(COMP, 'already_exists', { userId });
     } else {
-        // Schedule first run at next 04:00 UTC
-        const now = new Date();
-        const fireAt = new Date(now);
-        fireAt.setUTCHours(4, 0, 0, 0);
-        if (fireAt.getTime() <= now.getTime()) {
-            fireAt.setUTCDate(fireAt.getUTCDate() + 1);
-        }
+        // Первый запуск считается тем же кроном, что и все последующие. Раньше
+        // он выставлялся отдельной арифметикой по UTC, и первая эволюция шла в
+        // 07:00 МСК, а все следующие — в 04:00: расписание разъезжалось само.
+        const fireAt = nextFire(EVOLUTION_CRON);
 
         await createDeferredTask({
             userId,
-            fireAt: fireAt.toISOString(),
+            fireAt,
             type: 'prompt',
             payload: { prompt: '__evolution__' },
             context: 'evolution',
@@ -257,14 +287,17 @@ export async function initEvolution(userId: string): Promise<void> {
             recurrenceCron: EVOLUTION_CRON,
         });
 
-        logger.info(COMP, 'created', { userId, fireAt: fireAt.toISOString(), cron: EVOLUTION_CRON });
+        logger.info(COMP, 'created', {
+            userId, fireAt, cron: EVOLUTION_CRON,
+            schedule: describeCron(EVOLUTION_CRON), tz: appTimezone(),
+        });
     }
 
-    // ── Weekly digest (Sunday 12:00 MSK) ──
+    // ── Weekly digest ──
     if (existing.some((t) => t.context === 'weekly_digest')) {
         logger.info(COMP, 'weekly_digest_exists', { userId });
     } else {
-        const digestFireAt = nextCronFire(WEEKLY_DIGEST_CRON);
+        const digestFireAt = nextFire(WEEKLY_DIGEST_CRON);
         await createDeferredTask({
             userId,
             fireAt: digestFireAt,
@@ -282,7 +315,10 @@ export async function initEvolution(userId: string): Promise<void> {
             recurrenceCron: WEEKLY_DIGEST_CRON,
         });
 
-        logger.info(COMP, 'weekly_digest_created', { userId, fireAt: digestFireAt, cron: WEEKLY_DIGEST_CRON });
+        logger.info(COMP, 'weekly_digest_created', {
+            userId, fireAt: digestFireAt, cron: WEEKLY_DIGEST_CRON,
+            schedule: describeCron(WEEKLY_DIGEST_CRON), tz: appTimezone(),
+        });
     }
 }
 
@@ -294,13 +330,17 @@ export async function runEvolution(userId: string): Promise<string | null> {
     const now = new Date();
     const state = loadState(userId);
 
-    // Determine "since" — last run or 24h ago
-    const sinceIso = state.lastRunAt ?? new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    // Курсор и колонка messages.created_at — в одном формате базы, поэтому
+    // сравниваются напрямую, без починки строк на лету.
+    const since = state.lastRunAt
+        ? (parseDbTime(state.lastRunAt) ?? new Date(now.getTime() - 24 * 3600_000))
+        : new Date(now.getTime() - 24 * 3600_000);
+    const sinceDb = toDbTime(since);
 
-    logger.info(COMP, 'run_start', { userId, since: sinceIso });
+    logger.info(COMP, 'run_start', { userId, since: toUtcIso(since) });
 
     // Load day's messages (final text only — that's what's stored in DB)
-    let messages = loadDayMessages(userId, sinceIso);
+    let messages = loadDayMessages(userId, sinceDb);
 
     // Из обучающей выборки вырезаем события мессенджера: там дословный текст,
     // написанный посторонними. Иначе чужая фраза попадает в суточный разбор,
@@ -316,16 +356,16 @@ export async function runEvolution(userId: string): Promise<string | null> {
 
     if (messages.length === 0) {
         logger.info(COMP, 'skip_no_messages', { userId });
-        saveState(userId, { lastRunAt: now.toISOString() });
+        saveState(userId, { lastRunAt: toDbTime(now) });
         return null;
     }
 
     const conversation = formatConversation(messages);
     const workspaceDir = process.env.WORKSPACE_PATH || './workspace';
-    const analyzedDate = mskDate(messages[messages.length - 1].created_at);
+    const analyzedDate = dayOf(messages[messages.length - 1].created_at);
     const dailyNote = getDailyNote(analyzedDate);
     const prompt = buildEvolutionPrompt(conversation, workspaceDir, dailyNote);
-    const dateStr = now.toISOString().slice(0, 10);
+    const dateStr = localDate(now);
 
     // Capture the protected SOUL core and snapshot the workspace BEFORE evolving.
     const coreBefore = extractCore(readSoul(workspaceDir));
@@ -353,12 +393,12 @@ export async function runEvolution(userId: string): Promise<string | null> {
         });
     } catch (err) {
         logger.error(COMP, 'execution_error', { userId, error: String(err) });
-        saveState(userId, { lastRunAt: now.toISOString() });
+        saveState(userId, { lastRunAt: toDbTime(now) });
         return null;
     }
 
     // Update state
-    saveState(userId, { lastRunAt: now.toISOString() });
+    saveState(userId, { lastRunAt: toDbTime(now) });
 
     // ── Protected core enforcement ──
     // If SOUL.md had a CORE block and it changed or disappeared, restore SOUL.md
@@ -391,7 +431,7 @@ export async function runEvolution(userId: string): Promise<string | null> {
             }
 
             const diaryLines = [
-                `Эволюция ${now.toISOString().slice(0, 10)}`,
+                `Эволюция ${localDate(now)}`,
                 `Сообщений проанализировано: ${messages.length}`,
             ];
             if (filesChanged.length > 0) {
