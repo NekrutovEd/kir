@@ -15,27 +15,21 @@ import {
 } from '../skills/approval-engine.js';
 import type { ApprovalDecision } from '../skills/approval-classifier.js';
 import { registerAction, encodeCallbackData } from './interactive.js';
+import { describeAction } from '../skills/approval-describe.js';
 
 const COMP = 'tg-approval';
-
-// ---------------------------------------------------------------------------
-// Russian labels for tool descriptions
-// ---------------------------------------------------------------------------
-
-const TOOL_LABELS: Record<string, string> = {
-    'calendar:delete': 'Удаление события из календаря',
-    'tasks:delete': 'Удаление задачи',
-    'deferred_task:cancel': 'Отмена отложенной задачи',
-    'session:kill': 'Остановка суб-агента',
-};
 
 // ---------------------------------------------------------------------------
 // Approval message builder
 // ---------------------------------------------------------------------------
 
+/**
+ * Собирает вопрос, на который можно ответить, ничего не зная о внутренностях.
+ * Ни имени инструмента, ни класса, ни JSON: только что произойдёт, с чем
+ * именно и чем обернётся отказ.
+ */
 function buildApprovalMessage(request: ApprovalRequest): string {
-    const label = TOOL_LABELS[request.toolName] ?? `Выполнение инструмента «${request.toolName}»`;
-    const paramsPreview = JSON.stringify(request.toolInput).slice(0, 200);
+    const action = describeAction(request.toolName, request.toolInput ?? {});
 
     // Короткий отпечаток запроса. Агент умеет нарисовать похожий диалог через
     // interactive_prompt, но этого значения он не знает: оно выводится из id
@@ -45,13 +39,18 @@ function buildApprovalMessage(request: ApprovalRequest): string {
         .digest('hex')
         .slice(0, 6);
 
-    return [
-        `⚠️ Требуется подтверждение · #${mark}`,
-        ``,
-        `Действие: ${label}`,
-        `Класс: ${request.approvalClass}`,
-        `Параметры: ${paramsPreview}`,
-    ].join('\n');
+    const lines = [
+        `❓ ${action.title}?`,
+        '',
+        ...action.details,
+        '',
+        action.consequence,
+        '',
+        'Разрешить?',
+        `· проверочный код #${mark}`,
+    ];
+
+    return lines.filter((l, i, arr) => !(l === '' && arr[i - 1] === '')).join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -94,10 +93,10 @@ export function initApprovalAction(bot: Bot): void {
         resolveApproval(id, decision);
 
         const statusText = decision === 'deny'
-            ? '✗ Отклонено.'
+            ? '✗ Отказано — агент ничего не менял.'
             : decision === 'allow-always'
-                ? '✓ Подтверждено (всегда).'
-                : '✓ Подтверждено.';
+                ? '✓ Разрешено. Такие действия больше не спрашиваю.'
+                : '✓ Разрешено.';
 
         await ctx.editMessage?.(statusText);
         await ctx.answerQuery?.(statusText);
@@ -110,10 +109,13 @@ export function initApprovalAction(bot: Bot): void {
         const message = buildApprovalMessage(request);
 
         // Short codes: y=allow-once, a=allow-always, n=deny
+        // Подписи полными словами: «Да / Всегда / Нет» рядом с описанием
+        // действия читаются как ответ на другой вопрос.
         const keyboard = new InlineKeyboard()
-            .text('Да ✓', encodeCallbackData('approve', `${request.id}:y`))
-            .text('Всегда ✓', encodeCallbackData('approve', `${request.id}:a`))
-            .text('Нет ✗', encodeCallbackData('approve', `${request.id}:n`));
+            .text('✓ Разрешить', encodeCallbackData('approve', `${request.id}:y`))
+            .text('✗ Отказать', encodeCallbackData('approve', `${request.id}:n`))
+            .row()
+            .text('Разрешать такое всегда, не спрашивать', encodeCallbackData('approve', `${request.id}:a`));
 
         logger.info(COMP, 'sending_buttons', {
             userId,
@@ -139,7 +141,11 @@ export function initApprovalAction(bot: Bot): void {
     // ── Wire delete callback for timeout cleanup ─────────────────
     setDeleteApprovalMessageCallback(async (userId: string, messageId: number) => {
         try {
-            await bot.api.editMessageText(Number(userId), messageId, '⏰ Подтверждение истекло.');
+            await bot.api.editMessageText(
+                Number(userId), messageId,
+                '⏰ Ответа не было пять минут — на всякий случай ничего не менял. '
+                + 'Если действие нужно, попроси меня ещё раз.',
+            );
             logger.info(COMP, 'timeout_message_updated', { userId, messageId });
         } catch (err) {
             logger.warn(COMP, 'timeout_message_update_failed', { userId, messageId, error: String(err) });

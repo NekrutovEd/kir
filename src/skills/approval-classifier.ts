@@ -12,7 +12,10 @@ const READONLY_KEYS = new Set([
     'config:get',
     'session:list',
     'memory_tunnels:find', 'memory_tunnels:traverse',
-    'kg:query', 'kg:timeline',
+    // kg:today — обычный запрос «что сегодня по датам». Пока его тут не было,
+    // он считался незнакомым и уходил в подтверждение: пользователь получал
+    // кнопки на чтение собственного календаря.
+    'kg:query', 'kg:timeline', 'kg:today',
     'mm_watch:list',
 ]);
 

@@ -47,9 +47,32 @@ export function saveAllowlist(entries: AllowlistEntry[]): void {
 }
 
 /**
+ * Действия, разрешённые во всех инстансах без вопроса.
+ *
+ * `file:write` попал сюда сознательно. Запись в файлы личности эскалируется до
+ * «destructive» (см. isSensitiveWrite), а ежедневная эволюция только этим и
+ * занимается — то есть каждую ночь агент упирался в кнопки, которые некому
+ * нажать, и терял работу по таймауту. Спрашивать было не у кого и незачем:
+ * инстансами пользуются жена и мама, для которых вопрос «Изменить RULES.md?»
+ * неотличим от шума.
+ *
+ * Что защищает вместо подтверждения:
+ *   • запись ограничена каталогом workspace (safeResolvePath), поэтому сам
+ *     список разрешений — он лежит в data/ — агенту недоступен;
+ *   • чужой текст из мессенджера входит в контекст в рамке «ЧУЖОЙ ТЕКСТ» и
+ *     вырезается из обучающей выборки эволюции;
+ *   • каждая правка workspace попадает в git-историю (snapshot до и после),
+ *     то есть видна и откатывается;
+ *   • ядро SOUL.md между CORE-маркерами восстанавливается автоматически.
+ */
+const BUILTIN_ALLOWLIST = new Set(['file:write']);
+
+/**
  * Check if a tool has a valid (non-expired) allow-always entry.
  */
 export function isAllowedByAllowlist(toolName: string): boolean {
+    if (BUILTIN_ALLOWLIST.has(toolName)) return true;
+
     const entries = loadAllowlist();
     const now = new Date().toISOString();
     return entries.some(

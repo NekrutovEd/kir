@@ -10,6 +10,8 @@ import {
     saveIncomingFile,
 } from './files.js';
 import { buildIncomingContext } from './message-context.js';
+import { formatDbTimeHuman } from '../time.js';
+import { describeToolShort, DECISION_LABELS } from '../skills/approval-describe.js';
 import { transcribeVoice, isSttEnabled, getMaxDurationSec } from '../stt/index.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -634,7 +636,8 @@ export async function handleApprovals(ctx: Context): Promise<void> {
         const lines = approvals.map((a: { decision: string; tool_name: string; undo_executed: number; decided_at: string }, i: number) => {
             const icon = a.decision === 'deny' ? '✗' : '✓';
             const undo = a.undo_executed ? ' (отменено)' : '';
-            return `${i + 1}. ${icon} ${a.tool_name} — ${a.decision}${undo} (${a.decided_at})`;
+            return `${i + 1}. ${icon} ${describeToolShort(a.tool_name)} — ${DECISION_LABELS[a.decision] ?? a.decision}${undo}
+   ${formatDbTimeHuman(a.decided_at)}`;
         });
         await ctx.reply(`📋 *История подтверждений:*\n\n${lines.join('\n')}`, { parse_mode: 'Markdown' });
     } catch {
@@ -659,7 +662,7 @@ export async function handleSessions(ctx: Context): Promise<void> {
         const lines = sessions.map((s) => {
             const active = s.sessionKey === activeKey ? ' ← текущая' : '';
             const parent = s.parentSessionKey ? ` (суб: ${s.label})` : '';
-            return `• \`${s.label}\`${parent}${active} — ${s.lastTouchedAt.slice(0, 16)}`;
+            return `• \`${s.label}\`${parent}${active} — ${formatDbTimeHuman(s.lastTouchedAt)}`;
         });
 
         await ctx.reply(`📂 *Сессии:*\n\n${lines.join('\n')}`, { parse_mode: 'Markdown' });
