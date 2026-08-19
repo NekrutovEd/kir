@@ -27,6 +27,7 @@ import {
 } from '../sessions/index.js';
 import { touchCacheWarmer } from '../llm/cache-warmer.js';
 import { runCliTurn } from '../llm/transport/cli.js';
+import { buildUserContent, type Attachment } from '../attachments/index.js';
 import { KIR_MCP_TOOL_NAMES, type KirMcpToolName } from '../llm/transport/mcp-tools.js';
 import { appTimezone, localDate, nowUtcIso, parseDbTime } from '../time.js';
 import { scheduleCloseout } from './closeout.js';
@@ -579,6 +580,12 @@ export interface ProcessMessageOptions {
      * каналами вывода наружу — см. `untrusted` в CliTurnParams.
      */
     untrusted?: boolean;
+    /**
+     * Файлы, приложенные к сообщению: картинки, документы. Разбираются в
+     * src/attachments — часть уходит модели как есть, часть текстом.
+     * На недоверенном ходе игнорируются.
+     */
+    attachments?: readonly Attachment[];
 }
 
 /**
@@ -620,7 +627,16 @@ async function _processMessageCli(
     // correct session (or starts fresh) and the closed period gets summarized.
     await maybeRotateSession(userId, sessionKey);
 
-    const ctx = await gatherContext(userId, text, 'cli');
+    // Вложения (картинки, документы) уходят модели блоками, а в историю и в
+    // подбор памяти идёт текстовая версия того же хода. На недоверенном ходе
+    // вложений нет: чужой файл — такой же канал инъекции, как чужой текст.
+    const attachments = opts?.untrusted ? [] : (opts?.attachments ?? []);
+    const built = attachments.length > 0
+        ? await buildUserContent(text, attachments)
+        : null;
+    const turnText = built?.text ?? text;
+
+    const ctx = await gatherContext(userId, turnText, 'cli');
 
     logger.debug(COMP, 'context_gathered', {
         user_id: userId,
@@ -638,7 +654,8 @@ async function _processMessageCli(
         result = await runCliTurn({
             userId,
             systemPrompt: ctx.systemPrompt,
-            userText: text,
+            userText: turnText,
+            userContent: built?.blocks,
             resumeSessionId,
             model: getCliModel(),
             untrusted: opts?.untrusted,
@@ -657,7 +674,8 @@ async function _processMessageCli(
         result = await runCliTurn({
             userId,
             systemPrompt: ctx.systemPrompt,
-            userText: text,
+            userText: turnText,
+            userContent: built?.blocks,
             model: getCliModel(),
             untrusted: opts?.untrusted,
             mcpToolNames: opts?.untrusted ? UNTRUSTED_TOOL_NAMES : undefined,
@@ -672,13 +690,13 @@ async function _processMessageCli(
     const finalText = result.text ||
         'Извини, не удалось сформировать ответ. Попробуй переформулировать запрос.';
 
-    persistMessage(userId, sessionKey, 'user', text);
+    persistMessage(userId, sessionKey, 'user', turnText);
     persistMessage(userId, sessionKey, 'assistant', finalText);
     touchSession(sessionKey);
 
     // Fire-and-forget regex fact capture from the USER text only (not the reply).
     void Promise.resolve()
-        .then(() => autoExtractAndSave([{ role: 'user', content: text }]))
+        .then(() => autoExtractAndSave([{ role: 'user', content: turnText }]))
         .catch((err) => logger.error(COMP, 'auto_extract_error', { error: String(err) }));
 
     logger.info(COMP, 'process_message_done', {
@@ -714,6 +732,13 @@ async function _processMessage(
         // the exchange into `messages` (for evolution + closeout).
         if (getTransport() === 'cli') {
             return await _processMessageCli(userId, text, sessionKey, opts);
+        }
+
+        // Запасной путь показывать модели вложения не умеет: у него свой узкий
+        // тип блоков. Файлы сводятся к тексту — извлечённому, где он есть, и к
+        // честному «посмотреть не могу» для картинок.
+        if (opts?.attachments?.length && !opts.untrusted) {
+            text = (await buildUserContent(text, opts.attachments, { nativeSupported: false })).text;
         }
 
         // ── 1. Load conversation history (summary + messages after cutoff) ──

@@ -92,13 +92,16 @@ export const TOOLS: Anthropic.Tool[] = [
     // ── Workspace files (3→1) ────────────────────────────────────
     {
         name: 'file',
-        description: 'Workspace file ops. read/list: path. write: path + content. Key files: SOUL.md, RULES.md, USER.md.',
+        description: 'Workspace file ops. read/list: path. write: path + content. Key files: SOUL.md, RULES.md, USER.md. '
+            + 'read also handles PDFs (returns extracted text, page by page) and images '
+            + '(the picture itself comes back — you can look at any image in the workspace).',
         input_schema: {
             type: 'object' as const,
             properties: {
                 action: { type: 'string', enum: ['read', 'write', 'list'] },
                 path: { type: 'string', description: 'Relative to workspace/ (e.g. "SOUL.md").' },
                 content: { type: 'string', description: 'File content (for write).' },
+                pages: { type: 'string', description: 'PDF only: page or range to read, e.g. "3" or "2-7". Default: from page 1.' },
             },
             required: ['action'],
         },

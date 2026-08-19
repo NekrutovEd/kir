@@ -11,6 +11,8 @@ import { z } from 'zod';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { executeToolCall } from '../../skills/executor.js';
+import { readWorkspaceFile } from '../../attachments/index.js';
+import { logger } from '../../logger.js';
 
 // The 8 tools exposed via MCP (Google integrations removed in REWORK_V2).
 export const KIR_MCP_TOOL_NAMES = [
@@ -27,9 +29,34 @@ export const KIR_MCP_TOOL_NAMES = [
 
 export type KirMcpToolName = (typeof KIR_MCP_TOOL_NAMES)[number];
 
-/** Wrap a raw executor result string into an MCP CallToolResult. */
+/**
+ * Wrap a raw executor result string into an MCP CallToolResult.
+ *
+ * Инструмент может вернуть не только текст: если это описание картинки
+ * (`file` с action "read"), сама картинка подставляется сюда блоком — модель
+ * увидит её так же, как приложенную к сообщению.
+ */
 function toResult(text: string) {
+    const image = asImageContent(text);
+    if (image) return { content: [image, { type: 'text' as const, text }] };
     return { content: [{ type: 'text' as const, text }] };
+}
+
+function asImageContent(text: string): { type: 'image'; data: string; mimeType: string } | null {
+    if (!text.startsWith('{') || !text.includes('"format":"image"')) return null;
+    try {
+        const parsed = JSON.parse(text) as {
+            status?: string; format?: string; path?: string; media_type?: string;
+        };
+        if (parsed.status !== 'ok' || parsed.format !== 'image' || !parsed.path) return null;
+        const data = readWorkspaceFile(parsed.path);
+        return { type: 'image', data: data.toString('base64'), mimeType: parsed.media_type ?? 'image/png' };
+    } catch (err) {
+        logger.warn('llm-mcp', 'image_attach_failed', {
+            error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+    }
 }
 
 /**
@@ -119,11 +146,14 @@ function memoryTunnelsTool(userId: string) {
 
 function fileTool(userId: string) {
     return makeTool(userId, 'file',
-        'Workspace file ops. read/list: path. write: path + content. Key files: SOUL.md, RULES.md, USER.md.',
+        'Workspace file ops. read/list: path. write: path + content. Key files: SOUL.md, RULES.md, USER.md. '
+        + 'read also handles PDFs (returns extracted text, page by page) and images '
+        + '(the picture itself comes back — you can look at any image in the workspace).',
         {
             action: z.enum(['read', 'write', 'list']),
             path: z.string().describe('Relative to workspace/ (e.g. "SOUL.md").').optional(),
             content: z.string().describe('File content (for write).').optional(),
+            pages: z.string().describe('PDF only: page or range to read, e.g. "3" or "2-7". Default: from page 1.').optional(),
         });
 }
 

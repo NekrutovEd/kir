@@ -7,7 +7,8 @@
 // ---------------------------------------------------------------------------
 
 import { query, createSdkMcpServer } from '@anthropic-ai/claude-agent-sdk';
-import type { HookEvent, HookCallbackMatcher, HookInput } from '@anthropic-ai/claude-agent-sdk';
+import type { HookEvent, HookCallbackMatcher, HookInput, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type Anthropic from '@anthropic-ai/sdk';
 import path from 'path';
 import { logger } from '../../logger.js';
 import { buildKirTools, KIR_MCP_TOOL_NAMES, type KirMcpToolName } from './mcp-tools.js';
@@ -59,6 +60,12 @@ export interface CliTurnParams {
     systemPrompt: string;
     /** The user (or task) message for this turn. */
     userText: string;
+    /**
+     * Ход с вложениями: готовые блоки Anthropic (картинки, документы, текст).
+     * Когда задан, prompt уходит потоком, иначе — строкой userText, как всегда.
+     * Собирается в src/attachments.
+     */
+    userContent?: Anthropic.ContentBlockParam[];
     /** CLI session id to resume; omit to start a fresh session. */
     resumeSessionId?: string;
     /** Model alias/id (default: CLAUDE_MODEL env, else 'haiku'). */
@@ -117,6 +124,21 @@ export async function runCliTurn(params: CliTurnParams): Promise<CliTurnResult> 
         });
         return runCliTurnOnce({ ...params, model: fallback });
     }
+}
+
+/**
+ * Ход с вложениями подаётся SDK потоком: строкой можно передать только текст,
+ * а картинки и документы живут блоками. Генератор отдаёт одно сообщение и
+ * закрывается — CLI на этом закрывает ввод и отвечает как на обычный ход.
+ * С resume совмещается: возобновление — отдельный флаг, формат ввода его не
+ * отменяет (проверено на живых ходах).
+ */
+async function* streamOnce(content: Anthropic.ContentBlockParam[]): AsyncGenerator<SDKUserMessage> {
+    yield {
+        type: 'user',
+        parent_tool_use_id: null,
+        message: { role: 'user', content },
+    };
 }
 
 async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
@@ -315,7 +337,7 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
 
     try {
         const q = query({
-            prompt: params.userText,
+            prompt: params.userContent ? streamOnce(params.userContent) : params.userText,
             options: {
                 model,
                 effort,

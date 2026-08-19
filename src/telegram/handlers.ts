@@ -5,10 +5,11 @@ import { formatForTelegram, stripMarkdown } from './format.js';
 import { splitMessage } from './sender.js';
 import {
     MAX_DOWNLOAD_BYTES,
-    buildIncomingFileNote,
     downloadTelegramFile,
     saveIncomingFile,
+    toAttachment,
 } from './files.js';
+import type { Attachment } from '../attachments/index.js';
 import { buildIncomingContext } from './message-context.js';
 import { formatDbTimeHuman } from '../time.js';
 import { describeToolShort, DECISION_LABELS } from '../skills/approval-describe.js';
@@ -21,7 +22,11 @@ const BOT_START_TIME = Date.now();
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
-export type MessageProcessor = (userId: string, text: string) => Promise<string>;
+export type MessageProcessor = (
+    userId: string,
+    text: string,
+    attachments?: readonly Attachment[],
+) => Promise<string>;
 
 export interface StatusData {
     uptimeSeconds: number;
@@ -212,50 +217,61 @@ export async function handleMessage(ctx: Context, botToken?: string): Promise<vo
 
     // Forward origin + reply quote, so the agent sees what the user refers to.
     const contextPrefix = buildIncomingContext(ctx);
-    // Reply to a message carrying a document → download it too.
-    const repliedFileNote = botToken ? await ingestRepliedFile(ctx, botToken) : null;
-    const fullText = [contextPrefix, repliedFileNote, text].filter(Boolean).join('\n\n');
+    // Reply to a message carrying a document or a photo → download it too.
+    const replied = botToken ? await ingestRepliedFile(ctx, botToken) : null;
+    const fullText = [contextPrefix, replied?.note, text].filter(Boolean).join('\n\n');
 
     // IMPORTANT: Process the message asynchronously (fire-and-forget).
     // This frees grammY's update loop so it can handle callback_query events
     // (approval buttons, interactive prompts) while the agent is running.
     // Without this, approval buttons cause a deadlock: agent waits for button
     // click, but grammY can't process the click because this handler is blocked.
-    void processMessageAsync(ctx, userId, fullText);
+    void processMessageAsync(ctx, userId, fullText, replied?.attachment ? [replied.attachment] : []);
 }
 
 /**
- * When the user replies to a message that carries a document, download that
- * document into workspace/inbox so the agent can actually read what is being
- * referred to. Returns a note for the agent, or null if there is no document.
+ * When the user replies to a message that carries a file, download it into
+ * workspace/inbox so the agent can look at what is being referred to.
+ * Возвращает вложение (его разберёт src/attachments) либо пояснение, почему
+ * не вышло.
  */
-async function ingestRepliedFile(ctx: Context, botToken: string): Promise<string | null> {
-    const doc = ctx.message?.reply_to_message?.document ?? ctx.message?.external_reply?.document;
-    if (!doc) return null;
+async function ingestRepliedFile(
+    ctx: Context,
+    botToken: string,
+): Promise<{ attachment?: Attachment; note?: string } | null> {
+    const replied = ctx.message?.reply_to_message ?? ctx.message?.external_reply;
+    const doc = replied?.document;
+    const photo = replied?.photo?.[replied.photo.length - 1];
+    if (!doc && !photo) return null;
 
-    if ((doc.file_size ?? 0) > MAX_DOWNLOAD_BYTES) {
-        return '[Файл из процитированного сообщения больше 20 МБ — Telegram не даёт ботам его скачать]';
+    const fileId = doc?.file_id ?? photo!.file_id;
+    const fileSize = doc?.file_size ?? photo!.file_size ?? 0;
+    const fileName = doc?.file_name ?? 'photo.jpg';
+
+    if (fileSize > MAX_DOWNLOAD_BYTES) {
+        return { note: '[Файл из процитированного сообщения больше 20 МБ — Telegram не даёт ботам его скачать]' };
     }
 
     try {
-        const file = await ctx.api.getFile(doc.file_id);
+        const file = await ctx.api.getFile(fileId);
         if (!file.file_path) throw new Error('getFile returned no file_path');
 
         const data = await downloadTelegramFile(botToken, file.file_path);
-        const saved = saveIncomingFile(doc.file_name ?? 'file.bin', data);
+        const saved = saveIncomingFile(fileName, data);
+        const attachment = toAttachment(saved, fileName, doc?.mime_type ?? 'image/jpeg');
 
-        logger.info('telegram', 'replied_document_ingested', {
+        logger.info('telegram', 'replied_file_ingested', {
             path: saved.relPath,
             sizeBytes: saved.sizeBytes,
-            isText: saved.isText,
+            mediaType: attachment.mediaType,
         });
 
-        return buildIncomingFileNote(saved, doc.mime_type, undefined);
+        return { attachment, note: '[Ниже — файл из процитированного сообщения]' };
     } catch (err) {
-        logger.error('telegram', 'replied_document_error', {
+        logger.error('telegram', 'replied_file_error', {
             error: err instanceof Error ? err.message : String(err),
         });
-        return '[Не удалось скачать файл из процитированного сообщения]';
+        return { note: '[Не удалось скачать файл из процитированного сообщения]' };
     }
 }
 
@@ -263,7 +279,12 @@ async function ingestRepliedFile(ctx: Context, botToken: string): Promise<string
  * Async message processor — runs outside grammY's update handler chain.
  * Sends typing indicators and replies directly via bot API.
  */
-async function processMessageAsync(ctx: Context, userId: string, text: string): Promise<void> {
+async function processMessageAsync(
+    ctx: Context,
+    userId: string,
+    text: string,
+    attachments: Attachment[] = [],
+): Promise<void> {
     const chatId = ctx.chat?.id;
     if (!chatId) return;
 
@@ -273,7 +294,7 @@ async function processMessageAsync(ctx: Context, userId: string, text: string): 
     }, 4000);
 
     try {
-        const response = await processor!(userId, text);
+        const response = await processor!(userId, text, attachments);
 
         await sendHumanized(ctx, response);
 
@@ -297,13 +318,88 @@ async function processMessageAsync(ctx: Context, userId: string, text: string): 
     }
 }
 
-// ── Document handler ───────────────────────────────────────────────────────
+// ── File / photo handlers ──────────────────────────────────────────────────
 
 /**
- * Handle an incoming document (file attachment): download it from Telegram,
- * save it into workspace/inbox, and hand the agent a message with the caption
- * plus either the inlined text content or a pointer to read it via the `file`
- * tool. Binary formats are saved but flagged as unreadable.
+ * Альбом: Telegram шлёт каждое фото отдельным апдейтом, связывая их общим
+ * media_group_id. Без сборки три фото превратились бы в три хода агента,
+ * поэтому вложения копятся здесь и уходят одним сообщением.
+ */
+const ALBUM_WINDOW_MS = 1500;
+
+interface PendingAlbum {
+    ctx: Context;
+    userId: string;
+    caption: string;
+    attachments: Attachment[];
+    timer: NodeJS.Timeout;
+}
+
+const pendingAlbums = new Map<string, PendingAlbum>();
+
+/** Скачать файл из Telegram, положить в inbox и описать вложением. */
+async function ingestFile(
+    ctx: Context,
+    botToken: string,
+    spec: { fileId: string; fileName: string; mimeType?: string },
+): Promise<Attachment> {
+    const file = await ctx.api.getFile(spec.fileId);
+    if (!file.file_path) throw new Error('getFile returned no file_path');
+
+    const data = await downloadTelegramFile(botToken, file.file_path);
+    const saved = saveIncomingFile(spec.fileName, data);
+    return toAttachment(saved, spec.fileName, spec.mimeType);
+}
+
+/**
+ * Отдать вложение агенту: либо сразу, либо — если это часть альбома — подождать
+ * соседей и отправить всё вместе.
+ */
+function deliverAttachment(ctx: Context, userId: string, attachment: Attachment, caption: string): void {
+    const groupId = ctx.message?.media_group_id;
+
+    if (!groupId) {
+        const text = [buildIncomingContext(ctx), caption].filter(Boolean).join('\n\n');
+        void processMessageAsync(ctx, userId, text, [attachment]);
+        return;
+    }
+
+    const album = pendingAlbums.get(groupId);
+    if (album) {
+        clearTimeout(album.timer);
+        album.attachments.push(attachment);
+        // Подпись у альбома одна и приезжает с любым из файлов группы.
+        if (!album.caption && caption) album.caption = caption;
+        album.timer = scheduleAlbumFlush(groupId);
+        return;
+    }
+
+    pendingAlbums.set(groupId, {
+        ctx, userId, caption, attachments: [attachment], timer: scheduleAlbumFlush(groupId),
+    });
+}
+
+/** Окно ожидания соседей по альбому; после него группа уходит агенту целиком. */
+function scheduleAlbumFlush(groupId: string): NodeJS.Timeout {
+    return setTimeout(() => {
+        const album = pendingAlbums.get(groupId);
+        if (!album) return;
+        pendingAlbums.delete(groupId);
+
+        logger.info('telegram', 'album_delivered', {
+            userId: album.userId,
+            count: album.attachments.length,
+        });
+
+        const text = [buildIncomingContext(album.ctx), album.caption].filter(Boolean).join('\n\n');
+        void processMessageAsync(album.ctx, album.userId, text, album.attachments);
+    }, ALBUM_WINDOW_MS);
+}
+
+/**
+ * Handle an incoming document: download it, save into workspace/inbox and hand
+ * it to the agent as an attachment. Что с ним делать — показать модели, достать
+ * текст или честно отказаться — решает src/attachments.
  */
 export async function handleDocument(ctx: Context, botToken: string): Promise<void> {
     const doc = ctx.message?.document;
@@ -325,30 +421,71 @@ export async function handleDocument(ctx: Context, botToken: string): Promise<vo
     await ctx.replyWithChatAction('typing');
 
     try {
-        const file = await ctx.getFile();
-        if (!file.file_path) throw new Error('getFile returned no file_path');
-
-        const data = await downloadTelegramFile(botToken, file.file_path);
-        const saved = saveIncomingFile(doc.file_name ?? 'file.bin', data);
+        const fileName = doc.file_name ?? 'file.bin';
+        const attachment = await ingestFile(ctx, botToken, {
+            fileId: doc.file_id, fileName, mimeType: doc.mime_type,
+        });
 
         logger.info('telegram', 'document_received', {
             userId,
-            path: saved.relPath,
-            sizeBytes: saved.sizeBytes,
-            isText: saved.isText,
-            mimeType: doc.mime_type,
+            path: attachment.relPath,
+            sizeBytes: attachment.sizeBytes,
+            mediaType: attachment.mediaType,
         });
 
-        const note = buildIncomingFileNote(saved, doc.mime_type, ctx.message?.caption);
-        const contextPrefix = buildIncomingContext(ctx);
-        const text = [contextPrefix, note].filter(Boolean).join('\n\n');
-        void processMessageAsync(ctx, userId, text);
+        deliverAttachment(ctx, userId, attachment, ctx.message?.caption ?? '');
     } catch (err) {
         logger.error('telegram', 'document_intake_error', {
             userId,
             error: err instanceof Error ? err.message : String(err),
         });
         await ctx.reply('Не получилось скачать файл из Telegram. Попробуй прислать ещё раз.');
+    }
+}
+
+/**
+ * Handle an incoming photo. Telegram отдаёт несколько размеров одного снимка —
+ * берём самый крупный, он же самый читаемый для модели.
+ */
+export async function handlePhoto(ctx: Context, botToken: string): Promise<void> {
+    const sizes = ctx.message?.photo;
+    if (!sizes || sizes.length === 0) return;
+
+    const userId = String(ctx.from?.id ?? '');
+
+    if (!processor) {
+        logger.error('telegram', 'no_processor', { event: 'handlePhoto called but no processor set' });
+        await ctx.reply('Бот ещё не полностью инициализирован. Попробуй позже.');
+        return;
+    }
+
+    const largest = sizes[sizes.length - 1];
+    if ((largest.file_size ?? 0) > MAX_DOWNLOAD_BYTES) {
+        await safeReply(ctx, 'Фотография больше 20 МБ — Telegram не даёт ботам скачивать такие.');
+        return;
+    }
+
+    await ctx.replyWithChatAction('typing');
+
+    try {
+        const attachment = await ingestFile(ctx, botToken, {
+            fileId: largest.file_id, fileName: 'photo.jpg', mimeType: 'image/jpeg',
+        });
+
+        logger.info('telegram', 'photo_received', {
+            userId,
+            path: attachment.relPath,
+            sizeBytes: attachment.sizeBytes,
+            album: !!ctx.message?.media_group_id,
+        });
+
+        deliverAttachment(ctx, userId, attachment, ctx.message?.caption ?? '');
+    } catch (err) {
+        logger.error('telegram', 'photo_intake_error', {
+            userId,
+            error: err instanceof Error ? err.message : String(err),
+        });
+        await ctx.reply('Не получилось скачать фотографию из Telegram. Попробуй прислать ещё раз.');
     }
 }
 
@@ -435,8 +572,9 @@ export async function handleVoice(ctx: Context, botToken: string): Promise<void>
 export async function handleUnsupportedMedia(ctx: Context): Promise<void> {
     await safeReply(
         ctx,
-        'Пока умею читать файлы, присланные как документ (текстовые форматы: txt, md, csv, json, код), '
-        + 'и голосовые сообщения. Фото и видео прочитать не могу — пришли текстом или файлом.',
+        'Пока умею смотреть фотографии и картинки, читать файлы (pdf и текстовые форматы: txt, md, '
+        + 'csv, json, код) и слушать голосовые. Видео и музыку — нет: перескажи словами или '
+        + 'пришли кадр картинкой.',
     );
 }
 
@@ -458,7 +596,8 @@ export async function handleHelp(ctx: Context): Promise<void> {
         '• Ответы на вопросы и генерация текста',
         '• Отложенные задачи по расписанию',
         '• Запоминание важной информации',
-        '• Чтение присланных файлов (текстовые форматы: txt, md, csv, json, код)',
+        '• Просмотр фотографий и картинок (вижу, что на них)',
+        '• Чтение присланных файлов (pdf и текстовые форматы: txt, md, csv, json, код)',
         '• Понимание голосовых сообщений (распознаю и отвечаю текстом)',
         '',
         'Просто отправь текстовое сообщение, чтобы начать диалог.',

@@ -12,6 +12,7 @@ import { startServer, stopServer } from './server/index.js';
 import { ensureRepo } from './workspace/git-safety.js';
 import { initStt } from './stt/index.js';
 import type { Bot } from 'grammy';
+import type { Attachment } from './attachments/index.js';
 import { seedWorkspaceFromTemplates } from './workspace/bootstrap.js';
 import { describeCron, formatDbTimeHuman } from './time.js';
 
@@ -129,7 +130,7 @@ async function main(): Promise<void> {
         processMessage: (
             userId: string,
             text: string,
-            opts?: { untrusted?: boolean },
+            opts?: { untrusted?: boolean; attachments?: readonly Attachment[] },
         ) => Promise<string>;
         processSystemEvent: (params: { userId: string; prompt: string; context?: string; sessionKey?: string }) => Promise<string>;
     }>('./agent/index.js');
@@ -137,7 +138,7 @@ async function main(): Promise<void> {
     const processMessage = agentModule?.processMessage ?? (async (
         _userId: string,
         text: string,
-        _opts?: { untrusted?: boolean },
+        _opts?: { untrusted?: boolean; attachments?: readonly Attachment[] },
     ) => {
         logger.warn('main', 'agent_not_available', { text: text.slice(0, 100) });
         return 'Agent module is not yet implemented. Message received but cannot be processed.';
@@ -195,10 +196,10 @@ async function main(): Promise<void> {
         logger.info('main', 'status_providers_set');
     }
 
-    setMessageProcessor(async (userId: string, text: string) => {
+    setMessageProcessor(async (userId: string, text: string, attachments) => {
         // Ensure user exists in DB on first message
         ensureUser(userId, 'telegram');
-        return processMessage(userId, text);
+        return processMessage(userId, text, attachments?.length ? { attachments } : undefined);
     });
     logger.info('main', 'message_processor_set');
 

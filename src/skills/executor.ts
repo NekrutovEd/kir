@@ -623,6 +623,8 @@ registerBuiltin('interactive_prompt', async (params) => {
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync, realpathSync } from 'node:fs';
 import { join, resolve, normalize, dirname, sep } from 'node:path';
+import { extractPdfText, looksLikePdf, parsePageRange } from '../pdf/index.js';
+import { guessMediaType, nativeFormatFor } from '../attachments/index.js';
 
 const WORKSPACE_DIR = process.env.WORKSPACE_PATH || './workspace';
 
@@ -659,7 +661,74 @@ function safeResolvePath(relativePath: string): string | null {
     return absTarget;
 }
 
-registerBuiltin('file', (params) => {
+/**
+ * Чтение картинки: сами байты в текстовый ответ не лезут — возвращается
+ * описание с пометкой формата, а подставить картинку в результат уже умеет
+ * MCP-слой (см. toResult в llm/transport/mcp-tools.ts). Так агент может
+ * посмотреть на любой файл в workspace, а не только на приложенный к сообщению.
+ *
+ * Возвращает null, если файл не картинка.
+ */
+function readImage(relPath: string, data: Buffer): string | null {
+    const format = nativeFormatFor(guessMediaType(relPath));
+    if (format?.kind !== 'image') return null;
+
+    const mediaType = guessMediaType(relPath);
+    if (data.length > format.maxBytes) {
+        return JSON.stringify({
+            status: 'error',
+            path: relPath,
+            format: 'image',
+            message: `Картинка весит ${(data.length / 1024 / 1024).toFixed(1)} МБ — это больше, `
+                + 'чем можно показать модели за раз.',
+        });
+    }
+
+    return JSON.stringify({
+        status: 'ok',
+        path: relPath,
+        format: 'image',
+        media_type: mediaType,
+        size_bytes: data.length,
+    });
+}
+
+/**
+ * Чтение PDF: наружу отдаётся текстовый слой, а не байты файла.
+ *
+ * Длинные документы приходят кусками — сколько страниц влезло, столько и
+ * вернулось, а в hint написано, как дочитать остальное.
+ */
+async function readPdf(relPath: string, data: Buffer, pages: string | undefined): Promise<string> {
+    const pdf = await extractPdfText(data, parsePageRange(pages) ?? {});
+
+    if (!pdf.ok) {
+        return JSON.stringify({
+            status: 'error', path: relPath, reason: pdf.reason, message: pdf.message,
+        });
+    }
+
+    const more = pdf.lastPage < pdf.totalPages
+        ? ` Дальше — повторный read с pages "${pdf.lastPage + 1}-${pdf.totalPages}".`
+        : '';
+    const hint = !pdf.truncated ? undefined
+        : pdf.lastPagePartial
+            ? `Стр. ${pdf.lastPage} длиннее лимита — показано только её начало.${more}`
+            : `Прочитано по стр. ${pdf.lastPage}.${more}`;
+
+    return JSON.stringify({
+        status: 'ok',
+        path: relPath,
+        format: 'pdf',
+        total_pages: pdf.totalPages,
+        pages_read: `${pdf.firstPage}-${pdf.lastPage}`,
+        truncated: pdf.truncated,
+        ...(hint ? { hint } : {}),
+        content: pdf.text,
+    });
+}
+
+registerBuiltin('file', async (params) => {
     const action = params.action as string;
     const relPath = (params.path as string) || '';
 
@@ -668,7 +737,11 @@ registerBuiltin('file', (params) => {
             const absPath = safeResolvePath(relPath);
             if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
             try {
-                return JSON.stringify({ status: 'ok', path: relPath, content: readFileSync(absPath, 'utf-8') });
+                const data = readFileSync(absPath);
+                if (looksLikePdf(relPath, data)) return await readPdf(relPath, data, params.pages as string | undefined);
+                const image = readImage(relPath, data);
+                if (image) return image;
+                return JSON.stringify({ status: 'ok', path: relPath, content: data.toString('utf-8') });
             } catch (err) {
                 return JSON.stringify({ status: 'error', message: `Read failed: ${(err as Error).message}` });
             }

@@ -15,6 +15,7 @@ import {
     handleSessionDelete,
     handleEvolution,
     handleDocument,
+    handlePhoto,
     handleVoice,
     handleUnsupportedMedia,
 } from './handlers.js';
@@ -152,9 +153,11 @@ export function createBot(config: Config): Bot {
 
     // ── File / media handlers ─────────────────────────────────────────
     bot.on('message:document', (ctx) => handleDocument(ctx, config.telegram.botToken));
+    bot.on('message:photo', (ctx) => handlePhoto(ctx, config.telegram.botToken));
     bot.on('message:voice', (ctx) => handleVoice(ctx, config.telegram.botToken));
+    // Видео и музыку модель на вход не принимает, голос уже разбирается через STT.
     bot.on(
-        ['message:photo', 'message:audio', 'message:video', 'message:video_note'],
+        ['message:audio', 'message:video', 'message:video_note'],
         handleUnsupportedMedia,
     );
 
