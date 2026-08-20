@@ -621,45 +621,15 @@ registerBuiltin('interactive_prompt', async (params) => {
 // Workspace file tools
 // ---------------------------------------------------------------------------
 
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync, realpathSync } from 'node:fs';
-import { join, resolve, normalize, dirname, sep } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { resolveWorkspacePath } from '../workspace/paths.js';
+import { sendWorkspaceFile } from './send-file.js';
 import { extractPdfText, looksLikePdf, parsePageRange } from '../pdf/index.js';
 import { guessMediaType, nativeFormatFor } from '../attachments/index.js';
 
 const WORKSPACE_DIR = process.env.WORKSPACE_PATH || './workspace';
 
-function safeResolvePath(relativePath: string): string | null {
-    const absWorkspace = resolve(WORKSPACE_DIR);
-    const absTarget = resolve(join(WORKSPACE_DIR, normalize(relativePath)));
-
-    // Сравнение с разделителем на конце: без него путь «../workspace-evil/x»
-    // прошёл бы проверку, потому что startsWith('/app/workspace') для него
-    // истинно. Сам каталог workspace тоже валиден.
-    if (absTarget !== absWorkspace && !absTarget.startsWith(absWorkspace + sep)) {
-        return null;
-    }
-
-    // Симлинк внутри workspace может указывать наружу, поэтому проверяем и
-    // реальный путь. Если самого workspace ещё нет (первый запуск), проверять
-    // нечего — префикса выше достаточно.
-    if (!existsSync(absWorkspace)) return absTarget;
-    const realWorkspace = realpathSync(absWorkspace);
-
-    // Для ещё не существующих файлов (запись) разыменовываем ближайший
-    // существующий каталог-предок, поднимаясь не выше самого workspace.
-    let probe = absTarget;
-    while (probe !== absWorkspace && !existsSync(probe)) {
-        const parent = dirname(probe);
-        if (parent === probe) break;
-        probe = parent;
-    }
-    const realProbe = existsSync(probe) ? realpathSync(probe) : realWorkspace;
-    if (realProbe !== realWorkspace && !realProbe.startsWith(realWorkspace + sep)) {
-        return null;
-    }
-
-    return absTarget;
-}
 
 /**
  * Чтение картинки: сами байты в текстовый ответ не лезут — возвращается
@@ -734,7 +704,7 @@ registerBuiltin('file', async (params) => {
 
     switch (action) {
         case 'read': {
-            const absPath = safeResolvePath(relPath);
+            const absPath = resolveWorkspacePath(relPath);
             if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
             try {
                 const data = readFileSync(absPath);
@@ -749,7 +719,7 @@ registerBuiltin('file', async (params) => {
 
         case 'write': {
             const content = (params.content as string) ?? '';
-            const absPath = safeResolvePath(relPath);
+            const absPath = resolveWorkspacePath(relPath);
             if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
             try {
                 const dir = dirname(absPath);
@@ -763,7 +733,7 @@ registerBuiltin('file', async (params) => {
         }
 
         case 'list': {
-            const absPath = safeResolvePath(relPath);
+            const absPath = resolveWorkspacePath(relPath);
             if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
             try {
                 if (!existsSync(absPath)) return JSON.stringify({ status: 'error', message: 'Directory not found.' });
@@ -779,6 +749,17 @@ registerBuiltin('file', async (params) => {
             } catch (err) {
                 return JSON.stringify({ status: 'error', message: `Error: ${(err as Error).message}` });
             }
+        }
+
+        case 'send': {
+            // Получателя выбирает не модель: файл уходит тому, с кем идёт
+            // разговор. Сам файл при этом остаётся лежать в workspace.
+            const result = await sendWorkspaceFile(
+                (params.user_id as string) || '',
+                relPath,
+                params.caption as string | undefined,
+            );
+            return JSON.stringify(result);
         }
 
         default:

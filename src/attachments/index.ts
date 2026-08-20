@@ -12,7 +12,7 @@
 
 import type Anthropic from '@anthropic-ai/sdk';
 import { readFileSync } from 'node:fs';
-import { join, resolve, normalize, sep } from 'node:path';
+import { resolveWorkspacePath } from '../workspace/paths.js';
 import { logger } from '../logger.js';
 import {
     MAX_ATTACHMENTS_PER_TURN, MAX_INLINE_CHARS, MAX_TURN_BYTES,
@@ -26,7 +26,6 @@ export type { Attachment } from './types.js';
 export { guessMediaType, nativeFormatFor } from './capabilities.js';
 
 const COMP = 'attachments';
-const WORKSPACE_DIR = process.env.WORKSPACE_PATH || './workspace';
 
 export interface BuiltUserContent {
     /** Блоки для CLI-транспорта: сначала вложения, затем текст. */
@@ -53,12 +52,9 @@ export function formatSize(bytes: number): string {
 
 /** Путь вложения всегда внутри workspace — сюда его кладёт приём файлов. */
 export function readWorkspaceFile(relPath: string): Buffer {
-    const absWorkspace = resolve(WORKSPACE_DIR);
-    const absTarget = resolve(join(WORKSPACE_DIR, normalize(relPath)));
-    if (!absTarget.startsWith(absWorkspace + sep)) {
-        throw new Error(`Attachment path escapes workspace: ${relPath}`);
-    }
-    return readFileSync(absTarget);
+    const abs = resolveWorkspacePath(relPath);
+    if (!abs) throw new Error(`Attachment path escapes workspace: ${relPath}`);
+    return readFileSync(abs);
 }
 
 function imageBlock(mediaType: string, data: Buffer): Anthropic.ContentBlockParam {

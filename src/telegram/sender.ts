@@ -1,4 +1,4 @@
-import { type Bot, InlineKeyboard } from 'grammy';
+import { type Bot, InlineKeyboard, InputFile } from 'grammy';
 import { logger } from '../logger.js';
 import { formatForTelegram, stripMarkdown } from './format.js';
 import type { InteractivePayload } from './interactive.js';
@@ -208,6 +208,23 @@ export async function sendMessage(
             // Remaining chunks are still attempted.
         }
     }
+}
+
+/**
+ * Send a file from disk as a Telegram document.
+ *
+ * Ошибку не глотаем, в отличие от sendMessage: агент должен узнать, что файл
+ * не дошёл, — иначе он скажет человеку «отправил», а в чате пусто.
+ */
+export async function sendDocument(
+    bot: Bot,
+    chatId: string | number,
+    absPath: string,
+    fileName: string,
+    caption?: string,
+): Promise<void> {
+    logger.info('telegram', 'send_document', { chatId: String(chatId), fileName });
+    await bot.api.sendDocument(chatId, new InputFile(absPath, fileName), caption ? { caption } : undefined);
 }
 
 /**

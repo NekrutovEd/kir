@@ -146,14 +146,17 @@ function memoryTunnelsTool(userId: string) {
 
 function fileTool(userId: string) {
     return makeTool(userId, 'file',
-        'Workspace file ops. read/list: path. write: path + content. Key files: SOUL.md, RULES.md, USER.md. '
+        'Workspace file ops. read/list: path. write: path + content. send: path (+caption) — '
+        + 'delivers the file to the person you are talking to, use it for anything you made for them. '
+        + 'Key files: SOUL.md, RULES.md, USER.md. '
         + 'read also handles PDFs (returns extracted text, page by page) and images '
         + '(the picture itself comes back — you can look at any image in the workspace).',
         {
-            action: z.enum(['read', 'write', 'list']),
+            action: z.enum(['read', 'write', 'list', 'send']),
             path: z.string().describe('Relative to workspace/ (e.g. "SOUL.md").').optional(),
             content: z.string().describe('File content (for write).').optional(),
             pages: z.string().describe('PDF only: page or range to read, e.g. "3" or "2-7". Default: from page 1.').optional(),
+            caption: z.string().describe('Send only: short note shown with the file.').optional(),
         });
 }
 

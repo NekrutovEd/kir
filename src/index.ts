@@ -411,6 +411,20 @@ async function main(): Promise<void> {
         logger.info('main', 'interactive_prompt_initialized');
     }
 
+    // 11e. Wire outgoing files: инструмент file с action "send" отдаёт человеку
+    // то, что агент сам сделал, — записку, таблицу, выжимку.
+    const sendFileModule = await tryImport<{
+        setSendFileCallback: (fn: (userId: string, absPath: string, fileName: string, caption?: string) => Promise<void>) => void;
+    }>('./skills/send-file.js');
+
+    if (sendFileModule) {
+        const { sendDocument } = await import('./telegram/sender.js');
+        sendFileModule.setSendFileCallback(async (userId, absPath, fileName, caption) => {
+            await sendDocument(bot, userId, absPath, fileName, caption);
+        });
+        logger.info('main', 'send_file_wired');
+    }
+
     // 11e. Migrate existing messages to sessions
     const sessionsModule = await tryImport<{
         migrateExistingMessages: () => void;
