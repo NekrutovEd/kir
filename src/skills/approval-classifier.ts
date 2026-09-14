@@ -28,6 +28,9 @@ const MUTATING_KEYS = new Set([
     'kg:add',
     'mm_watch:watch_channel', 'mm_watch:unwatch_channel',
     'mm_watch:watch_thread', 'mm_watch:unwatch_thread',
+    // Сигнал взрослому не должен упираться в кнопки подтверждения у ребёнка —
+    // иначе весь механизм можно отменить одним «нет».
+    'guardian_alert',
 ]);
 
 const DESTRUCTIVE_KEYS = new Set([

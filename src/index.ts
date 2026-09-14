@@ -217,6 +217,23 @@ async function main(): Promise<void> {
         logger.info('main', 'delivery_callback_set');
     }
 
+    // 9a. Канал тревожных сигналов взрослому (инструмент guardian_alert).
+    // Шлём напрямую через API бота, без sendMessage: тот глотает ошибки
+    // доставки, а здесь провал должен дойти до модели — сигнал, который
+    // молча потерялся, хуже отсутствия сигнала.
+    const guardianModule = await tryImport<{
+        setGuardianSender: (fn: (text: string) => Promise<void>) => void;
+        guardianChatId: () => string;
+    }>('./skills/guardian.js');
+
+    if (guardianModule && guardianModule.guardianChatId()) {
+        const guardianChat = guardianModule.guardianChatId();
+        guardianModule.setGuardianSender(async (text: string) => {
+            await bot.api.sendMessage(guardianChat, text);
+        });
+        logger.info('main', 'guardian_alerts_enabled', { chatId: guardianChat });
+    }
+
     // Set up agent callback for scheduler executor
     const schedulerExecutor = await tryImport<{
         setAgentCallback: (fn: (userId: string, text: string) => Promise<string>) => void;

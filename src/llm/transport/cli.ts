@@ -99,6 +99,32 @@ export interface CliTurnResult {
     text: string;
     sessionId: string | undefined;
     usage: { input_tokens: number; output_tokens: number } | undefined;
+    /**
+     * Модель дописала в ответ чужую реплику («user 6,96») и её отрезали.
+     * Сессия CLI хранит ответ целиком, и на resume такой образец учит модель
+     * повторять сбой — вызывающей стороне стоит начать сессию заново.
+     */
+    roleLeak?: boolean;
+}
+
+// Строка, с которой модель начинает писать за собеседника: «user На 1»,
+// «системное сообщение: …». Ловим только после пустой строки — посреди абзаца
+// так не пишут, а английский текст с «User …» с заглавной не задевается.
+// Английские роли — только строчными, как их пишет сбой.
+const ROLE_LEAK_RES = [
+    /\n[ \t]*\n[ \t]*(?:user|human|assistant)[ \t:]/,
+    /\n[ \t]*\n[ \t]*(?:пользователь|системное сообщение|system)[ \t]*:/i,
+];
+
+/**
+ * Отрезает хвост ответа, в котором модель продолжила диалог за другую сторону.
+ * На длинной сессии из коротких реплик модель иногда пишет транскрипт целиком:
+ * свой вопрос, а следом «user <ответ>» — ребёнок видит готовое решение.
+ */
+export function stripRoleLeak(text: string): { text: string; leaked: boolean } {
+    const cut = Math.min(...ROLE_LEAK_RES.map((re) => re.exec(text)?.index ?? Infinity));
+    if (!Number.isFinite(cut) || cut === 0) return { text, leaked: false };
+    return { text: text.slice(0, cut).trimEnd(), leaked: true };
 }
 
 /**
@@ -151,8 +177,11 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
     // mm_watch имеет смысл только там, где подключён Mattermost.
     const mmConfigured = !!(process.env.MM_URL
         && (process.env.MM_TOKEN || (process.env.MM_USERNAME && process.env.MM_PASSWORD)));
+    // guardian_alert — только у «детских» экземпляров с настроенным взрослым.
+    const guardianConfigured = !!(process.env.GUARDIAN_CHAT_ID ?? '').trim();
     const toolNames = (params.mcpToolNames ?? KIR_MCP_TOOL_NAMES)
-        .filter((n) => n !== 'mm_watch' || mmConfigured);
+        .filter((n) => n !== 'mm_watch' || mmConfigured)
+        .filter((n) => n !== 'guardian_alert' || guardianConfigured);
 
     // In-process MCP server exposing our tools, bound to this user.
     const kirServer = createSdkMcpServer({
@@ -334,6 +363,7 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
     let resultText = '';
     let sessionId: string | undefined = params.resumeSessionId;
     let usage: CliTurnResult['usage'];
+    let roleLeak = false;
 
     try {
         const q = query({
@@ -370,7 +400,16 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
                     : undefined;
 
                 if (message.subtype === 'success') {
-                    resultText = message.result;
+                    const stripped = stripRoleLeak(message.result);
+                    resultText = stripped.text;
+                    if (stripped.leaked) {
+                        roleLeak = true;
+                        logger.warn(COMP, 'role_leak_trimmed', {
+                            userId: params.userId,
+                            sessionId,
+                            cut: message.result.slice(stripped.text.length).trim().slice(0, 200),
+                        });
+                    }
                 } else {
                     logger.warn(COMP, 'result_error', {
                         subtype: message.subtype,
@@ -396,5 +435,5 @@ async function runCliTurnOnce(params: CliTurnParams): Promise<CliTurnResult> {
         throw err;
     }
 
-    return { text: resultText, sessionId, usage };
+    return { text: resultText, sessionId, usage, roleLeak };
 }

@@ -683,7 +683,15 @@ async function _processMessageCli(
     }
 
     // Persist the CLI session id so the next turn resumes this session.
-    if (result.sessionId) {
+    // Если модель дописала реплику за собеседника, сессию не продолжаем:
+    // в её истории ответ остался целиком и на resume сбой повторяется.
+    if (result.roleLeak) {
+        setCliSessionId(sessionKey, null);
+        logger.warn(COMP, 'cli_session_dropped_role_leak', {
+            user_id: userId,
+            cli_session_id: result.sessionId,
+        });
+    } else if (result.sessionId) {
         setCliSessionId(sessionKey, result.sessionId);
     }
 

@@ -529,6 +529,53 @@ registerBuiltin('mm_watch', async (params) => {
     }
 });
 
+// ── Guardian alert ──────────────────────────────────────────────────────
+// Тревожный сигнал взрослому (GUARDIAN_CHAT_ID) через бота этого же
+// экземпляра. Подтверждения у владельца не спрашивает — в этом смысл:
+// владелец детского инстанса — ребёнок, и блокировать сигнал он не должен.
+
+registerBuiltin('guardian_alert', async (params) => {
+    const { isGuardianConfigured, sendGuardianAlert } =
+        await import('./guardian.js');
+
+    if (!isGuardianConfigured()) {
+        return JSON.stringify({ status: 'error', message: 'Канал алертов не настроен (GUARDIAN_CHAT_ID пуст).' });
+    }
+
+    const topic = typeof params.topic === 'string' ? params.topic.trim() : '';
+    const details = typeof params.details === 'string' ? params.details.trim() : '';
+    if (!topic || !details) {
+        return JSON.stringify({ status: 'error', message: 'topic and details required.' });
+    }
+
+    const urgent = params.urgency === 'urgent';
+    // Простой текст без Markdown: сигнал не должен упасть на разметке.
+    // 4096 — лимит Telegram; сигнал по смыслу короткий, длинное режем.
+    const text = [
+        `${urgent ? '🚨 Срочный сигнал' : '⚠️ Сигнал'} от агента`,
+        '',
+        `Тема: ${topic}`,
+        '',
+        details,
+    ].join('\n').slice(0, 4000);
+
+    try {
+        await sendGuardianAlert(text);
+    } catch (err) {
+        // Модель должна узнать, что сигнал НЕ дошёл, — и сказать ребёнку
+        // обратиться к взрослому напрямую, а не считать дело сделанным.
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error(COMP, 'guardian_alert_failed', { error: message });
+        return JSON.stringify({
+            status: 'error',
+            message: `Сигнал НЕ доставлен (${message}). Скажи человеку обратиться к взрослому напрямую.`,
+        });
+    }
+
+    logger.info(COMP, 'guardian_alert_sent', { topic, urgent });
+    return JSON.stringify({ status: 'ok', message: 'Сигнал доставлен взрослому.' });
+});
+
 // ── Sessions ────────────────────────────────────────────────────────────
 
 registerBuiltin('session', async (params) => {

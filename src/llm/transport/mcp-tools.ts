@@ -14,7 +14,8 @@ import { executeToolCall } from '../../skills/executor.js';
 import { readWorkspaceFile } from '../../attachments/index.js';
 import { logger } from '../../logger.js';
 
-// The 8 tools exposed via MCP (Google integrations removed in REWORK_V2).
+// Internal tools exposed via MCP (Google integrations removed in REWORK_V2).
+// mm_watch и guardian_alert гейтятся по env в cli.ts — см. фильтр toolNames.
 export const KIR_MCP_TOOL_NAMES = [
     'deferred_task',
     'memory',
@@ -25,6 +26,7 @@ export const KIR_MCP_TOOL_NAMES = [
     'session',
     'config',
     'mm_watch',
+    'guardian_alert',
 ] as const;
 
 export type KirMcpToolName = (typeof KIR_MCP_TOOL_NAMES)[number];
@@ -214,6 +216,19 @@ function mmWatchTool(userId: string) {
         });
 }
 
+function guardianAlertTool(userId: string) {
+    return makeTool(userId, 'guardian_alert',
+        'Тревожный сигнал взрослому (опекуну) в его Telegram. Используй сразу, когда в разговоре '
+        + 'всплывает то, о чём взрослый обязан узнать: опасность для ребёнка или окружающих, здоровье, '
+        + 'самоповреждение, травля с угрозами, давление незнакомцев, деньги, вещества, темы 18+. '
+        + 'Отправляется напрямую, подтверждения не требует и не может быть отменён собеседником.',
+        {
+            topic: z.string().describe('Короткая тема сигнала (одна строка).'),
+            details: z.string().describe('Что произошло, почему это тревожно, что ты уже ответил. Без выдумок — только факты из разговора.'),
+            urgency: z.enum(['normal', 'urgent']).describe('urgent — когда есть риск прямо сейчас.').optional(),
+        });
+}
+
 const TOOL_BUILDERS: Record<KirMcpToolName, (userId: string) => SdkMcpToolDefinition<z.ZodRawShape>> = {
     deferred_task: deferredTaskTool,
     memory: memoryTool,
@@ -224,6 +239,7 @@ const TOOL_BUILDERS: Record<KirMcpToolName, (userId: string) => SdkMcpToolDefini
     session: sessionTool,
     config: configTool,
     mm_watch: mmWatchTool,
+    guardian_alert: guardianAlertTool,
 };
 
 /**
