@@ -43,6 +43,11 @@ const WEEKLY_DIGEST_CRON = '0 12 * * 0';  // воскресенье, 12:00 ме�
 const CORE_START = '<!-- CORE:START -->';
 const CORE_END = '<!-- CORE:END -->';
 
+// Сбой не сдвигает курсор, и следующая ночь разбирает пропущенное. Но после
+// нескольких сбоев подряд окно не должно расти без предела: промпт разбора
+// ограничен, и старше трёх суток переписка всё равно уже ушла в заметки дня.
+const MAX_BACKLOG_MS = 3 * 24 * 60 * 60 * 1000;
+
 // Soft size limits for personality files (chars). Over → prompt asks to distill.
 const FILE_LIMITS: Record<string, number> = {
     'SOUL.md': 4000,
@@ -343,9 +348,14 @@ export async function runEvolution(userId: string): Promise<string | null> {
 
     // Курсор и колонка messages.created_at — в одном формате базы, поэтому
     // сравниваются напрямую, без починки строк на лету.
-    const since = state.lastRunAt
+    let since = state.lastRunAt
         ? (parseDbTime(state.lastRunAt) ?? new Date(now.getTime() - 24 * 3600_000))
         : new Date(now.getTime() - 24 * 3600_000);
+    const floor = new Date(now.getTime() - MAX_BACKLOG_MS);
+    if (since < floor) {
+        logger.warn(COMP, 'backlog_capped', { userId, since: toUtcIso(since), floor: toUtcIso(floor) });
+        since = floor;
+    }
     const sinceDb = toDbTime(since);
 
     logger.info(COMP, 'run_start', { userId, since: toUtcIso(since) });
@@ -393,7 +403,11 @@ export async function runEvolution(userId: string): Promise<string | null> {
     // Import processSystemEvent lazily to avoid circular deps
     const { processSystemEvent } = await import('../agent/index.js');
 
-    let reply: string;
+    // Сбой разбора (перегрузка API, пустой ответ) — не результат. Раньше текст
+    // ошибки считался ответом: курсор сдвигался, и день пропадал из обучения
+    // навсегда — так потерялась просьба пользователя, пришедшая в день сбоя.
+    let reply = '';
+    let failed = false;
     try {
         reply = await processSystemEvent({
             userId,
@@ -401,17 +415,20 @@ export async function runEvolution(userId: string): Promise<string | null> {
             context: 'evolution',
             tools: EVOLUTION_TOOLS as any,
             systemPrompt: prompt,
+            throwOnError: true,
         });
     } catch (err) {
-        logger.error(COMP, 'execution_error', { userId, error: String(err) });
-        saveState(userId, { lastRunAt: toDbTime(now) });
-        return null;
+        failed = true;
+        logger.error(COMP, 'failed_will_retry', {
+            userId,
+            since: toUtcIso(since),
+            messageCount: messages.length,
+            error: String(err),
+        });
     }
 
-    // Update state
-    saveState(userId, { lastRunAt: toDbTime(now) });
-
     // ── Protected core enforcement ──
+    // Проверяется и после сбоя: модель могла успеть переписать файлы до ошибки.
     // If SOUL.md had a CORE block and it changed or disappeared, restore SOUL.md
     // from the pre-evolution HEAD commit.
     if (coreBefore !== null) {
@@ -424,6 +441,11 @@ export async function runEvolution(userId: string): Promise<string | null> {
             await restoreFileFromHead('SOUL.md');
         }
     }
+
+    // Курсор не двигаем: этот же период разберёт следующий запуск.
+    if (failed) return null;
+
+    saveState(userId, { lastRunAt: toDbTime(now) });
 
     const isNoop = reply.includes('EVOLUTION_OK') && reply.length < 200;
     logger.info(COMP, isNoop ? 'noop' : 'completed', {

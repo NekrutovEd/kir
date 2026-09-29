@@ -843,6 +843,9 @@ async function _processMessage(
  * @param params.userId  - The user on whose behalf this runs
  * @param params.prompt  - The prompt to send to the LLM
  * @param params.context - Optional additional context to inject
+ * @param params.throwOnError - Бросать исключение вместо текста «Ошибка…».
+ *   Фоновые разборы с курсором (эволюция, closeout) иначе принимают текст
+ *   ошибки за результат, сдвигают курсор и теряют период навсегда.
  */
 export async function processSystemEvent(params: {
     userId: string;
@@ -851,6 +854,7 @@ export async function processSystemEvent(params: {
     sessionKey?: string;
     tools?: Tool[];
     systemPrompt?: string;
+    throwOnError?: boolean;
 }): Promise<string> {
     const { userId, prompt, context } = params;
 
@@ -895,6 +899,9 @@ export async function processSystemEvent(params: {
                 context,
             });
 
+            if (!result.text && params.throwOnError) {
+                throw new Error('пустой ответ на системную задачу');
+            }
             return result.text || `Ошибка: пустой ответ на системную задачу.`;
         }
 
@@ -918,6 +925,9 @@ export async function processSystemEvent(params: {
             context,
         });
 
+        if (!finalText && params.throwOnError) {
+            throw new Error('пустой ответ на системную задачу');
+        }
         return finalText;
     } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -926,6 +936,7 @@ export async function processSystemEvent(params: {
             error: errMsg,
         });
 
+        if (params.throwOnError) throw err;
         return `Ошибка при выполнении системной задачи: ${errMsg}`;
     }
 }

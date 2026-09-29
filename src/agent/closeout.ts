@@ -22,6 +22,10 @@ const COMP = 'closeout';
 // The closeout gets only the kg tool — daily note is written by code below.
 const CLOSEOUT_TOOLS = TOOLS.filter((t) => t.name === 'kg');
 
+// Сбой не сдвигает курсор, и период подхватит следующее закрытие сессии; окно
+// при этом не растёт дальше трёх суток.
+const MAX_BACKLOG_MS = 3 * 24 * 60 * 60 * 1000;
+
 // ---------------------------------------------------------------------------
 // State (DB-backed cursor, mirrors evolution_state)
 // ---------------------------------------------------------------------------
@@ -153,7 +157,12 @@ export async function runCloseout(userId: string): Promise<string | null> {
 
     // Closed period = messages since the last closeout (fallback: last 48h).
     const cursor = parseDbTime(loadCursor(userId));
-    const since = cursor ?? new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    let since = cursor ?? new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const floor = new Date(now.getTime() - MAX_BACKLOG_MS);
+    if (since < floor) {
+        logger.warn(COMP, 'backlog_capped', { userId, since: toUtcIso(since), floor: toUtcIso(floor) });
+        since = floor;
+    }
     const sinceDb = toDbTime(since);
 
     const messages = loadMessagesSince(userId, sinceDb);
@@ -171,6 +180,8 @@ export async function runCloseout(userId: string): Promise<string | null> {
 
     const { processSystemEvent } = await import('./index.js');
 
+    // Сбой — не резюме: раньше текст ошибки уходил в заметку дня как итог
+    // периода, а курсор сдвигался, и период больше не разбирался.
     let summary: string;
     try {
         summary = await processSystemEvent({
@@ -179,10 +190,15 @@ export async function runCloseout(userId: string): Promise<string | null> {
             context: 'closeout',
             tools: CLOSEOUT_TOOLS as Tool[],
             systemPrompt,
+            throwOnError: true,
         });
     } catch (err) {
-        logger.error(COMP, 'execution_error', { userId, error: String(err) });
-        saveCursor(userId, toDbTime(now));
+        logger.error(COMP, 'failed_will_retry', {
+            userId,
+            since: toUtcIso(since),
+            messageCount: messages.length,
+            error: String(err),
+        });
         return null;
     }
 
