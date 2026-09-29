@@ -7,6 +7,7 @@ import { initLLM } from './llm/client.js';
 import { createBot, startBot } from './telegram/bot.js';
 import { setMessageProcessor } from './telegram/handlers.js';
 import { sendMessage } from './telegram/sender.js';
+import { isSilentReply } from './scheduler/silent.js';
 // Approval is now wired internally via setupApprovalHandler → setSendApprovalCallback
 import { startServer, stopServer } from './server/index.js';
 import { ensureRepo } from './workspace/git-safety.js';
@@ -258,6 +259,10 @@ async function main(): Promise<void> {
         schedulerExecutor.setProcessAndDeliverCallback(async (userId: string, text: string) => {
             ensureUser(userId, 'telegram');
             const response = await processMessage(userId, text);
+            if (isSilentReply(response)) {
+                logger.info('main', 'scheduler_reply_suppressed', { userId });
+                return response;
+            }
             await sendMessage(bot, userId, response);
             return response;
         });

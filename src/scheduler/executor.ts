@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { logger } from '../logger.js';
 import { TOOLS } from '../llm/tools.js';
 import type { DeferredTask } from './index.js';
+import { SILENT_REPLY_HINT } from './silent.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -119,6 +120,7 @@ function formatSchedulerMessage(task: DeferredTask): string {
     parts.push(`Инструкция: ${task.payload.prompt as string}`);
     parts.push('---');
     parts.push('Отвечай пользователю от своего имени. Не упоминай планировщик и систему задач.');
+    parts.push(SILENT_REPLY_HINT);
 
     return parts.join('\n');
 }
