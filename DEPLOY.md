@@ -244,7 +244,7 @@ TZ=Europe/Moscow
     build: .
     image: kir-kir              # переиспользуем образ, а не пересобираем
     container_name: kir-aurora-agent
-    restart: on-failure:3
+    restart: unless-stopped
     env_file: .env.aurora
     volumes:
       - ./instances/aurora/data:/app/data
@@ -348,6 +348,30 @@ docker system df             # что вообще занимает место
 ```json
 { "log-driver": "json-file", "log-opts": { "max-size": "50m", "max-file": "3" } }
 ```
+
+**Автозапуск.** Сервер должен подниматься сам, без человека. Для этого есть два слоя:
+
+1. *Внутри ВМ.* У всех сервисов `restart: unless-stopped`, а systemd включает при
+   загрузке `docker`, OpenVPN и сторож VPN. После перезагрузки или рестарта
+   демона всё поднимается само. `on-failure:N` сюда не подходит: после рестарта
+   Docker такие контейнеры не поднимаются, а после N падений подряд перестают перезапускаться совсем.
+2. *Снаружи ВМ* (Yandex Cloud). Облако может выключить машину само, например при
+   проблемах с оплатой. Изнутри такое не починить, поэтому в каталоге ВМ работает
+   функция `vm-autostart` (код в `scripts/yc-vm-autostart/`). Таймер
+   `vm-autostart-every-5min` вызывает её раз в 5 минут, и если ВМ в статусе
+   `STOPPED` и у неё есть метка `autostart=true`, функция её запускает. Сервисный
+   аккаунт `vm-autostart` с ролями `compute.operator` и `functions.functionInvoker`.
+
+Остановить ВМ намеренно: сначала снять метку, иначе через 5 минут она включится сама.
+
+```bash
+yc compute instance remove-labels <vm-id> --labels autostart
+yc compute instance add-labels <vm-id> --labels autostart=true   # вернуть
+yc serverless function logs vm-autostart                          # что делал сторож
+```
+
+Если облако заблокировано за неуплату, запуск не пройдёт, и функция будет
+падать с ошибкой в логах. Лечится только оплатой.
 
 **Бэкап.** Достаточно `data/`, `workspace/`, `instances/` и env-файлов —
 остальное пересоздаётся из репозитория.

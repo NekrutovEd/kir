@@ -7,7 +7,7 @@ services:
     # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
-    restart: on-failure:3
+    restart: unless-stopped
     env_file: .env
     environment:
       # Домашний каталог для git: при user с чужим uid его нет,
@@ -38,7 +38,7 @@ services:
     # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
-    restart: on-failure:3
+    restart: unless-stopped
     env_file:
       # Необязателен: сервис — пример под профилем. Без файла
       # compose не падает, а сервис просто не запускается.
@@ -73,7 +73,7 @@ services:
     # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
-    restart: on-failure:3
+    restart: unless-stopped
     env_file:
       # Необязателен: сервис — пример под профилем. Без файла
       # compose не падает, а сервис просто не запускается.
@@ -191,7 +191,7 @@ services:
     # случай на сервере), задай KIR_RUN_USER="uid:gid" в ./.env —
     # иначе контейнер не сможет писать в data/ и workspace/.
     user: "${KIR_RUN_USER:-node}"
-    restart: on-failure:3
+    restart: unless-stopped
     env_file:
       # Необязателен: сервис — пример под профилем. Без файла
       # compose не падает, а сервис просто не запускается.
