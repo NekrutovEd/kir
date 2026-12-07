@@ -11,8 +11,10 @@
 // ---------------------------------------------------------------------------
 
 import type Anthropic from '@anthropic-ai/sdk';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { extname } from 'node:path';
 import { resolveWorkspacePath } from '../workspace/paths.js';
+import { convertDocument, isOfficeDocument } from '../docconv/index.js';
 import { logger } from '../logger.js';
 import {
     MAX_ATTACHMENTS_PER_TURN, MAX_INLINE_CHARS, MAX_TURN_BYTES,
@@ -145,6 +147,13 @@ async function resolveAttachment(incoming: Attachment, nativeSupported: boolean)
             `Объясни человеку, что файл слишком тяжёлый, и ${native.tooBigAdvice}.`);
     }
 
+    // ── Word и родственные ─────────────────────────────────────────────────
+    // Модель их не принимает, поэтому конвертер делает из них PDF, а дальше
+    // это обычный PDF: короткий уйдёт целиком с вёрсткой, длинный — текстом.
+    if (isOfficeDocument(att.fileName) || isOfficeDocument(att.relPath)) {
+        return resolveOfficeDocument(att, data, nativeSupported);
+    }
+
     // ── Текстовый файл ─────────────────────────────────────────────────────
     if (isTextFile(att.fileName, att.mediaType, data)) {
         return asText(att, 'Содержимое файла:', data.toString('utf-8'));
@@ -186,6 +195,62 @@ async function resolveAttachment(incoming: Attachment, nativeSupported: boolean)
     return asRefusal(att, 'такой формат прочитать нечем',
         'Скажи человеку обычными словами, что этот тип файла не открывается, '
         + 'и попроси прислать текстом, фотографией или PDF.');
+}
+
+/**
+ * Путь PDF-копии офисного документа: рядом с оригиналом, с тем же именем.
+ * По нему агент потом дочитывает длинный документ инструментом file.
+ */
+export function officePdfCopyPath(relPath: string): string {
+    return `${relPath}.pdf`;
+}
+
+/**
+ * Офисный документ → PDF-копия в workspace (один раз) → обычная дорога PDF.
+ * Возвращает путь копии или объяснение, почему не вышло.
+ */
+export async function ensureOfficePdfCopy(relPath: string, data: Buffer):
+    Promise<{ ok: true; pdfRelPath: string; pdf: Buffer } | { ok: false; reason: string; message: string }> {
+    const pdfRelPath = officePdfCopyPath(relPath);
+    const abs = resolveWorkspacePath(pdfRelPath);
+    if (!abs) return { ok: false, reason: 'failed', message: 'неверный путь' };
+    if (existsSync(abs)) return { ok: true, pdfRelPath, pdf: readFileSync(abs) };
+
+    const converted = await convertDocument(data, extname(relPath), 'pdf');
+    if (!converted.ok) return converted;
+    writeFileSync(abs, converted.data);
+    return { ok: true, pdfRelPath, pdf: converted.data };
+}
+
+async function resolveOfficeDocument(att: Attachment, data: Buffer, nativeSupported: boolean): Promise<Resolved> {
+    const copy = await ensureOfficePdfCopy(att.relPath, data);
+    if (!copy.ok) {
+        const advice = copy.reason === 'unavailable'
+            ? 'Скажи человеку, что сейчас не получается открыть документ Word, и попроси прислать его же через '
+                + 'несколько минут или сохранить в PDF.'
+            : copy.reason === 'too-big'
+                ? 'Объясни, что документ слишком большой, и попроси прислать только нужную часть.'
+                : 'Скажи человеку, что документ не открывается (возможно, повреждён или под паролем), '
+                    + 'и попроси прислать его в PDF или фотографией.';
+        return asRefusal(att, copy.message, advice);
+    }
+
+    const asPdf: Attachment = {
+        fileName: `${att.fileName}.pdf`,
+        mediaType: 'application/pdf',
+        relPath: copy.pdfRelPath,
+        sizeBytes: copy.pdf.length,
+    };
+    const resolved = await resolveAttachment(asPdf, nativeSupported);
+    return {
+        ...resolved,
+        lines: [
+            `[Пользователь прислал документ Word: ${att.relPath} (${formatSize(att.sizeBytes)}). `
+            + `Для чтения он превращён в PDF: ${copy.pdfRelPath} — ниже уже он.]`,
+            ...resolved.lines,
+        ],
+        summary: `${att.fileName}: word → ${resolved.summary}`,
+    };
 }
 
 /**

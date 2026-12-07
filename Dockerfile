@@ -11,8 +11,12 @@ RUN python3 -m venv /opt/mcp-atlassian \
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install
+# Зависимости строго по package-lock.json: npm ci ставит ровно записанные
+# версии и падает, если файл блокировки расходится с package.json. Обновить
+# зависимости — осознанно: npm install/update в проекте, проверить, выложить
+# вместе с новым package-lock.json.
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY tsconfig.json ./
 COPY src/ ./src/

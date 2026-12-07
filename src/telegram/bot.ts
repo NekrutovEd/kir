@@ -1,6 +1,7 @@
 import { Bot } from 'grammy';
 import type { Config } from '../config.js';
 import { logger } from '../logger.js';
+import { retryTransientFileCalls } from './retry.js';
 import {
     handleMessage,
     handleHelp,
@@ -36,6 +37,8 @@ import type { InlineKeyboard } from 'grammy';
  */
 export function createBot(config: Config): Bot {
     const bot = new Bot(config.telegram.botToken);
+    // Telegram иногда отвечает 504 на файлы — пережидаем, а не теряем файл.
+    bot.api.config.use(retryTransientFileCalls());
     const allowedUserId = Number(config.telegram.allowedUserId);
 
     // ── Security middleware ────────────────────────────────────────────

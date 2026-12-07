@@ -9,6 +9,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, extname } from 'node:path';
 import { guessMediaType, type Attachment } from '../attachments/index.js';
+import { fetchWithRetry } from './retry.js';
 
 const WORKSPACE_DIR = process.env.WORKSPACE_PATH || './workspace';
 const INBOX_SUBDIR = 'inbox';
@@ -36,7 +37,8 @@ export function sanitizeFileName(name: string): string {
 /** Download a file from Telegram's file API. */
 export async function downloadTelegramFile(botToken: string, filePath: string): Promise<Buffer> {
     const url = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
-    const res = await fetch(url);
+    // Ссылка содержит токен бота — в журнал попадает только текст ошибки.
+    const res = await fetchWithRetry(url);
     if (!res.ok) {
         throw new Error(`Telegram file download failed: HTTP ${res.status}`);
     }

@@ -20,7 +20,7 @@ const READONLY_KEYS = new Set([
 ]);
 
 const MUTATING_KEYS = new Set([
-    'memory:save', 'file:write', 'file:send',
+    'memory:save', 'file:write', 'file:send', 'file:document',
     'deferred_task:create',
     'config:set', 'config:reload',
     'interactive_prompt',

@@ -13,6 +13,7 @@ import type { SdkMcpToolDefinition } from '@anthropic-ai/claude-agent-sdk';
 import { executeToolCall } from '../../skills/executor.js';
 import { readWorkspaceFile } from '../../attachments/index.js';
 import { logger } from '../../logger.js';
+import { DOCUMENT_MARKUP_HELP } from '../../docconv/index.js';
 
 // Internal tools exposed via MCP (Google integrations removed in REWORK_V2).
 // mm_watch и guardian_alert гейтятся по env в cli.ts — см. фильтр toolNames.
@@ -148,15 +149,21 @@ function memoryTunnelsTool(userId: string) {
 
 function fileTool(userId: string) {
     return makeTool(userId, 'file',
-        'Workspace file ops. read/list: path. write: path + content. send: path (+caption) — '
+        'Workspace file ops. read/list: path. write: path + content (plain text only — never .doc/.docx/.pdf). '
+        + 'document: path ending .docx or .pdf + content (HTML) (+title, +landscape) — builds a real, '
+        + 'properly formatted Word or PDF file; use it whenever the person needs a document, letter, '
+        + 'заявление, таблицу to print or send. ' + DOCUMENT_MARKUP_HELP + ' '
+        + 'send: path (+caption) — '
         + 'delivers the file to the person you are talking to, use it for anything you made for them. '
         + 'Key files: SOUL.md, RULES.md, USER.md. '
-        + 'read also handles PDFs (returns extracted text, page by page) and images '
+        + 'read also handles PDFs and Word files .doc/.docx/.rtf/.odt (returns extracted text, page by page) and images '
         + '(the picture itself comes back — you can look at any image in the workspace).',
         {
-            action: z.enum(['read', 'write', 'list', 'send']),
-            path: z.string().describe('Relative to workspace/ (e.g. "SOUL.md").').optional(),
-            content: z.string().describe('File content (for write).').optional(),
+            action: z.enum(['read', 'write', 'list', 'send', 'document']),
+            path: z.string().describe('Relative to workspace/ (e.g. "SOUL.md", "docs/Заявление.docx").').optional(),
+            content: z.string().describe('File content (for write); HTML body (for document).').optional(),
+            title: z.string().describe('Document only: title stored in file properties.').optional(),
+            landscape: z.boolean().describe('Document only: landscape A4 for wide tables.').optional(),
             pages: z.string().describe('PDF only: page or range to read, e.g. "3" or "2-7". Default: from page 1.').optional(),
             caption: z.string().describe('Send only: short note shown with the file.').optional(),
         });

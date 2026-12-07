@@ -1,4 +1,5 @@
 import type Anthropic from '@anthropic-ai/sdk';
+import { DOCUMENT_MARKUP_HELP } from '../docconv/index.js';
 
 export const TOOLS: Anthropic.Tool[] = [
     // ── Deferred tasks (3→1) ──────────────────────────────────────
@@ -92,17 +93,23 @@ export const TOOLS: Anthropic.Tool[] = [
     // ── Workspace files (3→1) ────────────────────────────────────
     {
         name: 'file',
-        description: 'Workspace file ops. read/list: path. write: path + content. send: path (+caption) — '
+        description: 'Workspace file ops. read/list: path. write: path + content (plain text only — never .doc/.docx/.pdf). '
+            + 'document: path ending .docx or .pdf + content (HTML) (+title, +landscape) — builds a real, '
+            + 'properly formatted Word or PDF file; use it whenever the person needs a document, letter, '
+            + 'заявление, таблицу to print or send. ' + DOCUMENT_MARKUP_HELP + ' '
+            + 'send: path (+caption) — '
             + 'delivers the file to the person you are talking to, use it for anything you made for them. '
             + 'Key files: SOUL.md, RULES.md, USER.md. '
-            + 'read also handles PDFs (returns extracted text, page by page) and images '
+            + 'read also handles PDFs and Word files .doc/.docx/.rtf/.odt (returns extracted text, page by page) and images '
             + '(the picture itself comes back — you can look at any image in the workspace).',
         input_schema: {
             type: 'object' as const,
             properties: {
-                action: { type: 'string', enum: ['read', 'write', 'list', 'send'] },
-                path: { type: 'string', description: 'Relative to workspace/ (e.g. "SOUL.md").' },
-                content: { type: 'string', description: 'File content (for write).' },
+                action: { type: 'string', enum: ['read', 'write', 'list', 'send', 'document'] },
+                path: { type: 'string', description: 'Relative to workspace/ (e.g. "SOUL.md", "docs/Заявление.docx").' },
+                content: { type: 'string', description: 'File content (for write); HTML body (for document).' },
+                title: { type: 'string', description: 'Document only: title stored in file properties.' },
+                landscape: { type: 'boolean', description: 'Document only: landscape A4 for wide tables.' },
                 pages: { type: 'string', description: 'PDF only: page or range to read, e.g. "3" or "2-7". Default: from page 1.' },
                 caption: { type: 'string', description: 'Send only: short note shown with the file.' },
             },

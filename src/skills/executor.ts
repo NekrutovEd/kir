@@ -669,11 +669,64 @@ registerBuiltin('interactive_prompt', async (params) => {
 // ---------------------------------------------------------------------------
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, extname, basename } from 'node:path';
 import { resolveWorkspacePath } from '../workspace/paths.js';
 import { sendWorkspaceFile } from './send-file.js';
 import { extractPdfText, looksLikePdf, parsePageRange } from '../pdf/index.js';
-import { guessMediaType, nativeFormatFor } from '../attachments/index.js';
+import { guessMediaType, nativeFormatFor, ensureOfficePdfCopy } from '../attachments/index.js';
+import { convertDocument, isOfficeDocument, renderDocumentHtml } from '../docconv/index.js';
+
+/**
+ * Расширения, в которые нельзя писать текст через write: получится файл,
+ * который у человека «повреждён и не открывается». Для них есть action document.
+ */
+const BINARY_DOCUMENT_EXTENSIONS = new Set([
+    '.doc', '.docx', '.docm', '.dot', '.dotx', '.rtf', '.odt', '.pdf',
+    '.xls', '.xlsx', '.ods', '.ppt', '.pptx', '.odp',
+]);
+
+/** Предел на HTML одного документа — защищает конвертер от мусора. */
+const MAX_DOCUMENT_HTML_CHARS = 2 * 1024 * 1024;
+
+/** Собрать .docx или PDF из HTML-содержимого по шаблону оформления. */
+async function makeDocument(params: Record<string, unknown>, relPath: string): Promise<string> {
+    const ext = extname(relPath).toLowerCase();
+    if (ext !== '.docx' && ext !== '.pdf') {
+        return JSON.stringify({
+            status: 'error',
+            message: 'document: path must end with .docx (Word) or .pdf. For both formats call document twice.',
+        });
+    }
+    const content = (params.content as string) ?? '';
+    if (!content.trim()) return JSON.stringify({ status: 'error', message: 'document: content (HTML) is empty.' });
+    if (content.length > MAX_DOCUMENT_HTML_CHARS) {
+        return JSON.stringify({ status: 'error', message: 'document: content is too large (max 2 MB of HTML).' });
+    }
+    const absPath = resolveWorkspacePath(relPath);
+    if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
+
+    const title = (params.title as string) || basename(relPath, ext).replace(/_/g, ' ');
+    const html = renderDocumentHtml(content, title, params.landscape === true);
+    const converted = await convertDocument(Buffer.from(html, 'utf-8'), 'html', ext === '.docx' ? 'docx' : 'pdf');
+    if (!converted.ok) {
+        return JSON.stringify({
+            status: 'error',
+            message: `document: ${converted.message}. Do NOT fall back to writing HTML or text into a .doc/.docx file — `
+                + 'tell the person the document could not be built right now, or send the text in the chat.',
+        });
+    }
+
+    mkdirSync(dirname(absPath), { recursive: true });
+    writeFileSync(absPath, converted.data);
+    logger.info(COMP, 'document_created', { path: relPath, format: ext.slice(1), size: converted.data.length });
+    return JSON.stringify({
+        status: 'ok',
+        path: relPath,
+        format: ext.slice(1),
+        size_bytes: converted.data.length,
+        hint: 'Real file is ready. Deliver it with file send. To check the layout, file read on the .pdf version shows its text.',
+    });
+}
 
 const WORKSPACE_DIR = process.env.WORKSPACE_PATH || './workspace';
 
@@ -756,6 +809,15 @@ registerBuiltin('file', async (params) => {
             try {
                 const data = readFileSync(absPath);
                 if (looksLikePdf(relPath, data)) return await readPdf(relPath, data, params.pages as string | undefined);
+                if (isOfficeDocument(relPath)) {
+                    // Word читаем через PDF-копию: так одинаково работают страницы
+                    // и дочитывание длинных документов.
+                    const copy = await ensureOfficePdfCopy(relPath, data);
+                    if (!copy.ok) {
+                        return JSON.stringify({ status: 'error', path: relPath, reason: copy.reason, message: copy.message });
+                    }
+                    return await readPdf(copy.pdfRelPath, copy.pdf, params.pages as string | undefined);
+                }
                 const image = readImage(relPath, data);
                 if (image) return image;
                 return JSON.stringify({ status: 'ok', path: relPath, content: data.toString('utf-8') });
@@ -766,6 +828,13 @@ registerBuiltin('file', async (params) => {
 
         case 'write': {
             const content = (params.content as string) ?? '';
+            if (BINARY_DOCUMENT_EXTENSIONS.has(extname(relPath).toLowerCase())) {
+                return JSON.stringify({
+                    status: 'error',
+                    message: 'write saves plain text only — a .doc/.docx/.pdf made this way will not open. '
+                        + 'Use action "document" with path ending .docx or .pdf and HTML content.',
+                });
+            }
             const absPath = resolveWorkspacePath(relPath);
             if (!absPath) return JSON.stringify({ status: 'error', message: 'Invalid path.' });
             try {
@@ -797,6 +866,9 @@ registerBuiltin('file', async (params) => {
                 return JSON.stringify({ status: 'error', message: `Error: ${(err as Error).message}` });
             }
         }
+
+        case 'document':
+            return await makeDocument(params, relPath);
 
         case 'send': {
             // Получателя выбирает не модель: файл уходит тому, с кем идёт
