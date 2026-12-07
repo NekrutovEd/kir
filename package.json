@@ -17,7 +17,7 @@
     "cron-parser": "^4.9.0",
     "dotenv": "^16.4.7",
     "fastify": "^5.2.0",
-    "grammy": "^1.31.0",
+    "grammy": "^1.48.0",
     "mattermost-mcp": "git+https://github.com/runotwo/mattermost-mcp.git#d51b8dd35b6d1c7fa54c28e38a0920714b4af9c2",
     "unpdf": "^1.8.1",
     "ws": "^8.18.0",

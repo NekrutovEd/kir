@@ -1,6 +1,7 @@
 import { type Bot, InlineKeyboard, InputFile } from 'grammy';
 import { logger } from '../logger.js';
 import { formatForTelegram, stripMarkdown } from './format.js';
+import { prepareRichMarkdown, splitRichMarkdown, trySendRich } from './rich.js';
 import type { InteractivePayload } from './interactive.js';
 import { encodeCallbackData } from './interactive.js';
 
@@ -173,8 +174,10 @@ async function sendChunk(
 /**
  * Send a (potentially long) text message to a Telegram chat.
  *
- * - Splits at 4096 chars (preferring newline boundaries)
- * - Tries Markdown first, falls back to plain text on parse errors
+ * - Sends as a rich message first (GitHub-style Markdown: tables, headings,
+ *   lists, quotes, details…), split only past the rich-message limits
+ * - If Telegram rejects the rich message: splits at 4096 chars and tries
+ *   legacy Markdown, then plain text
  * - Retries network errors with exponential backoff (3 attempts)
  * - Logs all sends and errors
  */
@@ -188,14 +191,22 @@ export async function sendMessage(
         return;
     }
 
-    const chunks = splitMessage(text);
+    const richParts = splitRichMarkdown(prepareRichMarkdown(text));
     logger.info('telegram', 'send_message', {
         chatId: String(chatId),
         totalLength: text.length,
-        chunks: chunks.length,
+        chunks: richParts.length,
     });
 
-    for (const chunk of chunks) {
+    for (const part of richParts) {
+        if (await trySendRich(bot.api, chatId, part)) continue;
+        await sendLegacy(bot, chatId, part);
+    }
+}
+
+/** Старый путь: куски по 4096 символов, legacy Markdown, затем простой текст. */
+async function sendLegacy(bot: Bot, chatId: string | number, text: string): Promise<void> {
+    for (const chunk of splitMessage(text)) {
         try {
             await sendChunk(bot, chatId, chunk);
         } catch (err) {
@@ -269,6 +280,11 @@ export async function sendInteractiveMessage(
                 keyboard.text(`${stylePrefix}${btn.label}`, callbackData);
             }
         }
+    }
+
+    const rich = prepareRichMarkdown(displayText);
+    if (rich.length > 0 && await trySendRich(bot.api, chatId, rich, keyboard ? { reply_markup: keyboard } : undefined)) {
+        return;
     }
 
     try {

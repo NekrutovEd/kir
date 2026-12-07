@@ -3,6 +3,7 @@ import { InputFile } from 'grammy';
 import { logger } from '../logger.js';
 import { formatForTelegram, stripMarkdown } from './format.js';
 import { splitMessage } from './sender.js';
+import { hasRichStructure, prepareRichMarkdown, splitRichMarkdown, trySendRich } from './rich.js';
 import {
     MAX_DOWNLOAD_BYTES,
     downloadTelegramFile,
@@ -113,6 +114,23 @@ async function safeReply(ctx: Context, text: string): Promise<void> {
     }
 }
 
+/**
+ * Ответ агента: rich-сообщение (таблицы, заголовки, списки и т. п.), а если
+ * Telegram его не принял — старым путём через safeReply.
+ */
+async function replyRich(ctx: Context, text: string): Promise<void> {
+    const chatId = ctx.chat?.id;
+    const prepared = prepareRichMarkdown(text);
+    if (!chatId || !prepared) {
+        await safeReply(ctx, text);
+        return;
+    }
+    for (const part of splitRichMarkdown(prepared)) {
+        if (await trySendRich(ctx.api, chatId, part)) continue;
+        await safeReply(ctx, part);
+    }
+}
+
 // ── Humanized delivery ──────────────────────────────────────────────────────
 
 // Both knobs are re-rolled on every reply, so delivery style varies:
@@ -161,7 +179,8 @@ function splitIntoMessages(text: string, maxMessages: number): string[] {
  *      message instead of a text reply (falls back to text if reactions fail);
  *  (a) a long, paragraphed reply is sent as several messages with typing action
  *      and short pauses between them; the split threshold and message count are
- *      re-rolled per reply so the rhythm varies.
+ *      re-rolled per reply so the rhythm varies. A reply with structure (table,
+ *      headings, code, details) stays one message — it reads as one document.
  */
 async function sendHumanized(ctx: Context, text: string): Promise<void> {
     const trimmed = text.trim();
@@ -181,19 +200,19 @@ async function sendHumanized(ctx: Context, text: string): Promise<void> {
     const minChars = rollSplitThreshold();
     const maxMessages = randomInt(1, HUMANIZE_MAX_MESSAGES_CAP);
 
-    if (maxMessages > 1 && trimmed.length > minChars && trimmed.includes('\n\n')) {
+    if (maxMessages > 1 && trimmed.length > minChars && trimmed.includes('\n\n') && !hasRichStructure(trimmed)) {
         const parts = splitIntoMessages(trimmed, maxMessages);
         for (let i = 0; i < parts.length; i++) {
             if (i > 0) {
                 await ctx.replyWithChatAction('typing').catch(() => {});
                 await sleepMs(600 + Math.floor(Math.random() * 600)); // 600–1200 ms
             }
-            await safeReply(ctx, parts[i]);
+            await replyRich(ctx, parts[i]);
         }
         return;
     }
 
-    await safeReply(ctx, trimmed);
+    await replyRich(ctx, trimmed);
 }
 
 // ── Message handler ────────────────────────────────────────────────────────
