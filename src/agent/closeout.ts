@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
 // Session closeout — background summarization of a rotated CLI session.
 //
-// When a CLI session rotates (idle > SESSION_IDLE_HOURS or a calendar day
-// change), continuity must survive in files rather than in the session
+// When a CLI session rotates (idle > SESSION_IDLE_HOURS; there is no midnight
+// reset), continuity must survive in files rather than in the session
 // (principle: "текст важнее памяти сессии"). A silent deferred task fires this:
 // it summarizes the closed period's messages into a daily note
 // (workspace/memory/YYYY-MM-DD.md via saveDailyNote) and lets the model persist
@@ -98,7 +98,7 @@ function noteDate(dbTime: string, tz: string): string {
 function buildCloseoutPrompt(conversation: string): string {
     return `# Закрытие сессии (closeout)
 
-Ты — фоновая система непрерывности агента KIR. Сессия завершилась (пауза или смена дня). Твоя задача — сохранить важное из закрытого периода в файлы памяти, чтобы контекст не потерялся.
+Ты — фоновая система непрерывности агента KIR. Сессия завершилась после долгой паузы. Твоя задача — сохранить важное из закрытого периода в файлы памяти, чтобы контекст не потерялся.
 
 ## Переписка закрытого периода
 

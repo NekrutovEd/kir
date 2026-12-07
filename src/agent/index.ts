@@ -57,10 +57,14 @@ function toMcpToolNames(tools: Tool[] | undefined): readonly KirMcpToolName[] | 
 // ---------------------------------------------------------------------------
 
 /**
- * Rotate the CLI session if it went idle past SESSION_IDLE_HOURS or the calendar
- * day changed (in the configured timezone). Rotation clears cli_session_id (so
- * the next turn starts a fresh CLI session) and schedules a silent closeout of
- * the just-closed period. Never blocks the user's reply.
+ * Rotate the CLI session if it went idle past SESSION_IDLE_HOURS. Rotation
+ * clears cli_session_id (so the next turn starts a fresh CLI session) and
+ * schedules a silent closeout of the just-closed period. Never blocks the
+ * user's reply.
+ *
+ * Смены суток здесь нет намеренно: сброс в полночь обрывал живой разговор —
+ * агент забывал всё, о чём говорили минуту назад. Дата приходит в системном
+ * промпте на каждом ходу, так что сессии не нужно перезапускаться ради неё.
  */
 async function maybeRotateSession(userId: string, sessionKey: string): Promise<void> {
     const cliSessionId = getCliSessionId(sessionKey);
@@ -70,17 +74,15 @@ async function maybeRotateSession(userId: string, sessionKey: string): Promise<v
     if (!lastTouched) return;
 
     const idleHours = parseInt(process.env.SESSION_IDLE_HOURS || '6', 10);
-    const tz = appTimezone();
     const now = new Date();
     const last = parseDbTime(lastTouched);
     if (!last) return;
 
     const idle = now.getTime() - last.getTime() > idleHours * 3600_000;
-    const dayChanged = localDate(last, tz) !== localDate(now, tz);
-    if (!idle && !dayChanged) return;
+    if (!idle) return;
 
     logger.info(COMP, 'session_rotated', {
-        userId, sessionKey, lastTouched, idle, dayChanged,
+        userId, sessionKey, lastTouched, idle,
     });
 
     setCliSessionId(sessionKey, null); // next turn starts a fresh CLI session
@@ -623,7 +625,7 @@ async function _processMessageCli(
     sessionKey: string,
     opts?: ProcessMessageOptions,
 ): Promise<string> {
-    // Rotate the CLI session first (idle/day change) so this turn resumes the
+    // Rotate the CLI session first (idle) so this turn resumes the
     // correct session (or starts fresh) and the closed period gets summarized.
     await maybeRotateSession(userId, sessionKey);
 
